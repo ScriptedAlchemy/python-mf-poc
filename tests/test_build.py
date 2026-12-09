@@ -191,6 +191,8 @@ def test_successful_rebuild_replaces_old_sources(tmp_path):
 def test_manifest_points_to_readable_archive_at_every_publish_step(tmp_path, monkeypatch):
     dist = build_project(write_project(tmp_path))
     entry = dist / "mf-manifest.json"
+    settings = tmp_path / "settings.py"
+    original = settings.read_bytes()
     observed = []
     replace = Path.replace
 
@@ -202,9 +204,9 @@ def test_manifest_points_to_readable_archive_at_every_publish_step(tmp_path, mon
         return result
 
     monkeypatch.setattr(Path, "replace", observe)
-    (tmp_path / "settings.py").write_text("WAREHOUSE = 'south'")
+    settings.write_text("WAREHOUSE = 'south'")
     build_project(tmp_path)
-    assert observed == [FILES["settings.py"].encode(), b"WAREHOUSE = 'south'"]
+    assert observed == [original, settings.read_bytes()]
 
 
 def test_failed_manifest_switch_leaves_previous_release_readable(tmp_path, monkeypatch):
