@@ -22,6 +22,7 @@ from .share_utils import (
     get_registered_share,
     get_shared_versions,
     get_target_shared_options,
+    is_default_share,
 )
 from .types import (
     DEFAULT_SCOPE,
@@ -181,47 +182,52 @@ class SharedHandler:
                 "initialized before loading shares.",
             )
             resolved = share_options_res
-            registered = get_registered_share(
-                self.share_scope_map, pkg_name, resolved, self.hooks.lifecycle.resolve_share, load_context
-            )
-            if registered is None and extra_options is not None and extra_options.custom_share_info is not None:
-                self._emit_error_load_share(pkg_name, resolved, load_context, recovered=True)
-                return False
-            target = registered if registered is not None else resolved
-            published: list[Shared] = []
+            while True:
+                registered, by_default = get_registered_share(
+                    self.share_scope_map, pkg_name, resolved, self.hooks.lifecycle.resolve_share, load_context
+                )
+                if registered is None and extra_options is not None and extra_options.custom_share_info is not None:
+                    self._emit_error_load_share(pkg_name, resolved, load_context, recovered=True)
+                    return False
+                target = registered if registered is not None else resolved
+                published: list[Shared] = []
 
-            def acquire() -> Any:
-                factory = target.get()
+                def acquire(target: Shared = target, published: list[Shared] = published) -> Any:
+                    factory = target.get()
+                    with federation_lock:
+                        target.lib = factory
+                        target.loaded = True
+                        add_use_in(target, host_name, host._share_identity)
+                        # Complete the records that still own this acquisition across all scopes.
+                        for record in published:
+                            if record.loading is loading and js_falsy(record.lib):
+                                record.lib = factory
+                                record.loaded = True
+                    return factory
+
+                # Selection ran with the lock released, because a plugin can take part in it. JS has no
+                # await between selecting a record and claiming it, so claim only what is still selected.
                 with federation_lock:
-                    target.lib = factory
-                    target.loaded = True
-                    add_use_in(target, host_name, host._share_identity)
-                    # Complete the records that still own this acquisition across all scopes.
-                    for record in published:
-                        if record.loading is loading and js_falsy(record.lib):
-                            record.lib = factory
-                            record.loaded = True
-                return factory
-
-            # One decision under the lock, so two threads never start two acquisitions for one record.
-            with federation_lock:
-                factory = loading = None
-                if registered is not None and not js_falsy(target.lib):
-                    add_use_in(target, host_name, host._share_identity)
-                    factory = target.lib
-                elif registered is not None and target.loading is not None and not target.loaded:
-                    loading = target.loading
-                elif callable(target.get):
-                    loading = Loading(acquire)
-                    self.set_shared(
-                        pkg_name,
-                        target,
-                        from_=host_name,
-                        lib=None,
-                        loaded=False,
-                        loading=loading,
-                        published=None if registered is not None else published,
-                    )
+                    if by_default and not is_default_share(self.share_scope_map, pkg_name, resolved, registered):
+                        continue
+                    factory = loading = None
+                    if registered is not None and not js_falsy(target.lib):
+                        add_use_in(target, host_name, host._share_identity)
+                        factory = target.lib
+                    elif registered is not None and target.loading is not None and not target.loaded:
+                        loading = target.loading
+                    elif callable(target.get):
+                        loading = Loading(acquire)
+                        self.set_shared(
+                            pkg_name,
+                            target,
+                            from_=host_name,
+                            lib=None,
+                            loaded=False,
+                            loading=loading,
+                            published=None if registered is not None else published,
+                        )
+                break
             if factory is None and loading is None:
                 self._emit_error_load_share(pkg_name, resolved, load_context, recovered=True)
                 return False
