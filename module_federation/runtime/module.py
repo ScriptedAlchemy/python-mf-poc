@@ -17,7 +17,7 @@ from .errors import (
     assert_,
     coded_error,
 )
-from .global_state import GLOBAL_LOADING
+from .global_state import GLOBAL_LOADING, federation_lock
 from .types import (
     DEFAULT_REMOTE_TYPE,
     DEFAULT_SCOPE,
@@ -364,7 +364,11 @@ class Module:
             raise
 
         if not load_factory:
-            return factory
+            def deferred() -> Any:
+                with federation_lock:
+                    return factory()
+
+            return deferred
         loader.before_execute_factory.emit(
             {"id": id, "expose": expose, "module_info": self.remote_info, "load_factory": load_factory, "origin": self.host}
         )
