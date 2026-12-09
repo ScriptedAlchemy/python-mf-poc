@@ -9,7 +9,7 @@ from .errors import RUNTIME_004, FederationError, assert_, coded_error, logger, 
 from .global_state import FEDERATION, GLOBAL_LOADING, federation_lock
 from .hooks import PluginSystem, SeriesHook, SyncWaterfallHook
 from .module import Module, get_remote_entry_unique_key, get_remote_info
-from .share_utils import js_keys, remove_shared_version
+from .share_utils import remove_shared_version
 from .types import (
     DEFAULT_REMOTE_TYPE,
     DEFAULT_SCOPE,
@@ -17,7 +17,7 @@ from .types import (
     Options,
     PreloadRemoteArgs,
     Remote,
-    ShareScope,
+    Shared,
     UserOptions,
     js_falsy,
 )
@@ -212,7 +212,10 @@ class RemoteHandler:
         with federation_lock:
             module = Module(get_remote_info(Remote(name=name, entry=url)), self.host)
             module.remote_entry_exports = container
+            previous = self.host.module_cache.get(name)
             self.host.module_cache[name] = module
+            if previous is not None:
+                self._release_module(previous)
             return module
 
     def get_remote_module_and_options(self, id: str) -> tuple[Module, dict[str, Any], dict[str, Any]]:
@@ -308,54 +311,71 @@ class RemoteHandler:
             )
 
     def remove_remote(self, remote: Remote) -> None:
-        try:
-            self._remove_remote(remote)
-        except Exception as exc:  # noqa: BLE001 - upstream logs and carries on
-            logger.error(f"removeRemote failed: {exc}")
+        with federation_lock:
+            try:
+                self.host.options.remotes[:] = [item for item in self.host.options.remotes if item.name != remote.name]
+                module = self.host.module_cache.pop(remote.name, None)
+                if module is not None:
+                    self._release_module(module)
+            except Exception as exc:
+                logger.error(f"removeRemote failed: {exc}")
 
-    def _remove_remote(self, remote: Remote) -> None:
-        host = self.host
-        name = remote.name
-        host.options.remotes[:] = [item for item in host.options.remotes if item.name != name]
-        loaded = host.module_cache.get(name)
-        if loaded is None:
+    def _release_module(self, module: Module) -> None:
+        instances = list(FEDERATION.live_instances)
+        entry = module.remote_entry_exports
+        key = get_remote_entry_unique_key(module.remote_info)
+        peers = [cached for instance in instances for cached in instance.module_cache.values()]
+        if not any(get_remote_entry_unique_key(peer.remote_info) == key for peer in peers):
+            GLOBAL_LOADING.pop(key, None)
+        if entry is None or any(peer.remote_entry_exports is entry for peer in peers):
             return
-        remote_info = loaded.remote_info
-        GLOBAL_LOADING.pop(get_remote_entry_unique_key(remote_info), None)
-        entry = loaded.remote_entry_exports
-        if callable(getattr(entry, "dispose", None)):
-            # The Python counterpart of deleting the container's global in JS.
-            entry.dispose()
 
-        instance_index = next(
-            (i for i, ins in enumerate(FEDERATION.instances) if ins.name == remote_info.name), -1
-        )
-        if instance_index != -1:
-            remote_ins = FEDERATION.instances[instance_index]
-            remote_ins_id = remote_ins.options.id or remote_info.name
-            all_unused = True
-            doomed: list[tuple[ShareScope, str, str]] = []
-            for share_scope_map in list(FEDERATION.share.values()):
-                for scope in share_scope_map.values():
-                    for pkg_name in js_keys(scope):
-                        versions = scope[pkg_name]
-                        for version in js_keys(versions):
-                            shared = versions[version]
-                            if shared.from_ != remote_info.name:
-                                continue
-                            if shared.loaded or shared.loading:
-                                shared.use_in[:] = [h for h in shared.use_in if h != remote_info.name]
-                                if shared.use_in:
-                                    all_unused = False
-                                    continue
-                            doomed.append((scope, pkg_name, version))
-            if all_unused:
-                remote_ins.share_scope_map = {}
-                FEDERATION.share.pop(remote_ins_id, None)
-            for scope, pkg_name, version in doomed:
-                remove_shared_version(scope, pkg_name, version)
-            del FEDERATION.instances[instance_index]
-        del host.module_cache[name]
+        owner = getattr(entry, "instance", None)
+        if owner in instances:
+            scopes = {
+                id(scope): scope
+                for scope_map in [*FEDERATION.share.values(), *(instance.share_scope_map for instance in instances)]
+                for scope in scope_map.values()
+            }
+            identity = owner._share_identity
+            retained = False
+            for scope in scopes.values():
+                for package, versions in list(scope.items()):
+                    for version, shared in list(versions.items()):
+                        if shared._provider is not identity:
+                            continue
+                        _forget_consumer(shared, identity, owner.name)
+                        if (shared.loaded or shared.loading) and shared.use_in:
+                            retained = True
+                        else:
+                            remove_shared_version(scope, package, version)
+            if retained:
+                return
+
+            for scope in scopes.values():
+                for versions in scope.values():
+                    for shared in versions.values():
+                        if identity in shared._consumers:
+                            _forget_consumer(shared, identity, owner.name)
+            if owner in FEDERATION.instances:
+                FEDERATION.instances.remove(owner)
+            for identifier, scope_map in list(FEDERATION.share.items()):
+                if scope_map is owner.share_scope_map:
+                    del FEDERATION.share[identifier]
+            dependencies = list(owner.module_cache.values())
+            owner.module_cache.clear()
+            for dependency in dependencies:
+                self._release_module(dependency)
+
+        dispose = getattr(entry, "dispose", None)
+        if callable(dispose):
+            dispose()
+
+
+def _forget_consumer(shared: Shared, identity: object, name: str) -> None:
+    shared._consumers.pop(identity, None)
+    if name in shared.use_in and name not in shared._consumers.values():
+        shared.use_in.remove(name)
 
 
 __all__ = ["RemoteHandler", "RemoteMatch", "match_remote", "match_remote_with_name_and_expose"]

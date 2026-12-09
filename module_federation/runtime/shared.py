@@ -125,6 +125,9 @@ class SharedHandler:
 
     def register_shared(self, global_options: Options, user_options: UserOptions) -> tuple[ShareInfos, ShareInfos]:
         all_share_infos, new_share_infos = format_share_configs(global_options, user_options)
+        for infos in new_share_infos.values():
+            for info in infos:
+                info._provider = self.host._share_identity
         for pkg_name, infos in new_share_infos.items():
             for info in infos:
                 for sc in info.scope or []:
@@ -186,7 +189,7 @@ class SharedHandler:
             if registered is not None:
                 target = registered
                 if not js_falsy(target.lib):
-                    add_use_in(target, host_name)
+                    add_use_in(target, host_name, host._share_identity)
                     self._emit_after_load_share(pkg_name, resolved, registered, load_context)
                     return target.lib
                 if target.loading is not None and not target.loaded:
@@ -194,7 +197,7 @@ class SharedHandler:
                     target.loaded = True
                     if js_falsy(target.lib):
                         target.lib = factory
-                    add_use_in(target, host_name)
+                    add_use_in(target, host_name, host._share_identity)
                     self._emit_after_load_share(pkg_name, resolved, registered, load_context)
                     return factory
                 if not callable(target.get):
@@ -203,7 +206,7 @@ class SharedHandler:
 
                 def acquire_registered() -> Any:
                     factory = target.get()
-                    add_use_in(target, host_name)
+                    add_use_in(target, host_name, host._share_identity)
                     target.loaded = True
                     target.lib = factory
                     return factory
@@ -227,7 +230,7 @@ class SharedHandler:
                 factory = target.get()
                 target.lib = factory
                 target.loaded = True
-                add_use_in(target, host_name)
+                add_use_in(target, host_name, host._share_identity)
                 for record in published:
                     if record.loading is loading and js_falsy(record.lib):
                         record.lib = factory

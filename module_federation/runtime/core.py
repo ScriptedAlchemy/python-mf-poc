@@ -6,7 +6,7 @@ import asyncio
 from typing import Any
 
 from .errors import RUNTIME_010, coded_error
-from .global_state import federation_lock
+from .global_state import FEDERATION, federation_lock
 from .hooks import PluginSystem, SeriesHook, SyncHook, SyncWaterfallHook
 from .module import Module
 from .plugin import register_plugins
@@ -61,6 +61,7 @@ class ModuleFederation:
         )
         self.version = RUNTIME_VERSION
         self.name = user_options.name
+        self._share_identity = object()
         self.module_cache: dict[str, Module] = {}
         default_options = Options(id="", name=user_options.name)
         self.options = default_options
@@ -68,7 +69,9 @@ class ModuleFederation:
         self.remote_handler = RemoteHandler(self)
         self.share_scope_map: ShareScopeMap = self.shared_handler.share_scope_map
         self.register_plugins([*default_options.plugins, *(user_options.plugins or [])])
-        self.options = self.format_options(default_options, user_options)
+        with federation_lock:
+            FEDERATION.live_instances.add(self)
+            self.options = self.format_options(default_options, user_options)
 
     def init_options(self, user_options: UserOptionsInput) -> Options:
         with federation_lock:

@@ -92,6 +92,8 @@ class Shared:
     lib: Factory | None = None
     loaded: bool | None = None
     loading: Loading | None = None
+    _provider: object | None = field(default=None, repr=False)
+    _consumers: dict[object, str] = field(default_factory=dict, repr=False)
 
 
 ShareScope = dict[str, dict[str, Shared]]

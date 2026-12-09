@@ -124,7 +124,7 @@ class ContainerScope:
         self._read = read
         self._consume = consume
         self.modules: dict[str, ModuleType] = {}
-        self._ready: set[str] = set()
+        self._released = False
         self._remote_namespaces: dict[str, RemoteNamespace] = {}
         self.builtins = dict(vars(builtins))
         self.builtins["__import__"] = self._import
@@ -136,9 +136,8 @@ class ContainerScope:
 
     def require(self, local: str) -> ModuleType:
         """Executes an owned module once (the ``__webpack_require__(id)`` of this container)."""
-        if local in self._ready:
-            return self.modules[local]
         with federation_lock:
+            self._check_live()
             module = self.modules.get(local)
             if module is not None:
                 return module
@@ -172,19 +171,23 @@ class ContainerScope:
                 sys.modules.pop(fullname, None)
                 raise
             setattr(parent, leaf, module)
-            self._ready.add(local)
             return module
 
     def dispose(self) -> None:
         """Purges this container's ``__mf__`` modules; the prefix is never reused."""
         with federation_lock:
+            self._released = True
+            self.modules.clear()
             _scopes.pop(self.prefix, None)
             for name in [n for n in sys.modules if n == self.prefix or n.startswith(self.prefix + ".")]:
                 del sys.modules[name]
 
-    # __import__ for modules executed in this scope
+    def _check_live(self) -> None:
+        if self._released:
+            raise ImportError(f"Federation import scope {self.prefix!r} has been released")
 
     def _import(self, name: str, globals: Any = None, locals: Any = None, fromlist: Any = (), level: int = 0) -> Any:
+        self._check_live()
         globals = globals or {}
         if level > 0:
             package = globals.get("__package__") or ""

@@ -89,6 +89,7 @@ def format_share(share_args: Shared, from_: str, name: str, share_strategy: Shar
     strategy = share_args.strategy if share_args.strategy is not None else share_strategy
     formatted.strategy = "version-first" if js_falsy(strategy) else strategy
     formatted.use_in = list(share_args.use_in)
+    formatted._consumers = {}
     formatted.deps = list(share_args.deps)
     return formatted
 
@@ -258,7 +259,8 @@ def get_target_shared_options(
     return _merge_custom(resolver(share_infos.get(pkg_name)), custom)
 
 
-def add_use_in(shared: Shared, from_: str) -> None:
+def add_use_in(shared: Shared, from_: str, consumer: object) -> None:
+    shared._consumers[consumer] = from_
     if shared.use_in is None:
         shared.use_in = []
     if from_ not in shared.use_in:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+from weakref import WeakSet
 
 from .errors import warn
 from .types import Loading, ShareScopeMap
@@ -22,11 +23,13 @@ federation_lock = threading.RLock()
 class Federation:
     global_plugins: list[Any] = field(default_factory=list)
     instances: list[ModuleFederation] = field(default_factory=list)
+    live_instances: WeakSet[ModuleFederation] = field(default_factory=WeakSet)
     share: dict[str, ShareScopeMap] = field(default_factory=dict)
 
     def clear(self) -> None:
         self.global_plugins.clear()
         self.instances.clear()
+        self.live_instances.clear()
         self.share.clear()
 
 
