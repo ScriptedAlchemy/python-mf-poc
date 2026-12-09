@@ -154,9 +154,13 @@ class Container:
             if consumed is not None:
                 return consumed
             share = self._consumes[pkg_name]
+            getter = self._providers.get(pkg_name)
+            config = share.share_config()
+            if getter is None:
+                config.setdefault("required_version", False)
             custom = {
                 "scope": share.share_scope if isinstance(share.share_scope, list) else [share.share_scope],
-                "share_config": share.share_config(),
+                "share_config": config,
                 "strategy": self.instance.options.share_strategy,
             }
             factory = self.instance.load_share(
@@ -164,7 +168,6 @@ class Container:
                 LoadShareExtraOptions(custom_share_info=custom, context={"trigger": "build", "module_id": pkg_name}),
             )
             if factory is False:
-                getter = self._providers.get(pkg_name)
                 if getter is None:
                     coded_error(RUNTIME_012, {"shareKey": pkg_name})
                 factory = getter()

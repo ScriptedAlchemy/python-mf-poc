@@ -113,6 +113,8 @@ A `resolve_share` resolver returns the selected `Shared` record. JS returns `{ s
 | `__webpack_require__(id)` | `ContainerScope.require(module)` |
 | `mf-manifest.json` (`sdk` `Manifest`) | `mf-manifest.json` with the same top-level fields plus `python.modules` |
 
+Webpack infers an omitted `requiredVersion` from the consuming package's dependency metadata. Without an inferred range, it emits a consume without a version check. The Python container reads `requiredVersion` from its federation config. A consume-only share with no range uses `False` in the share resolver and accepts any available version.
+
 ## Error codes
 
 Every runtime failure raises `FederationError`. Coded ones carry `.code` and the upstream message: `[ Federation Runtime ]: <description> #RUNTIME-0xx`, then `args:` JSON, the docs link, and the original error.
