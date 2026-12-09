@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Callable
+from concurrent.futures import Future
 from typing import Any
 
 from module_federation.runtime.core import ModuleFederation
@@ -72,23 +73,28 @@ class WarningCount(logging.Handler):
         self.messages.append(record.getMessage())
 
 
+def spawn(fn: Callable[[], Any]) -> Future:
+    """Runs ``fn`` on a daemon thread, so a deadlock fails ``result(timeout=...)`` and cannot hang the run."""
+    future: Future = Future()
+
+    def run() -> None:
+        try:
+            future.set_result(fn())
+        except BaseException as exc:  # noqa: BLE001 - delivered through the future
+            future.set_exception(exc)
+
+    threading.Thread(target=run, daemon=True).start()
+    return future
+
+
 def in_threads(*fns: Callable[[], Any], timeout: float = 10) -> list[tuple[str, Any]]:
     """Runs each callable on its own thread and returns ``("ok", value)`` or ``("error", exc)`` for each.
 
     A callable still running at the timeout fails the test, so a deadlock is a failure and not a hang.
     """
-    outcomes: list[Any] = [None] * len(fns)
-
-    def run(index: int, fn: Callable[[], Any]) -> None:
-        try:
-            outcomes[index] = ("ok", fn())
-        except BaseException as exc:  # noqa: BLE001 - the outcome is the assertion
-            outcomes[index] = ("error", exc)
-
-    threads = [threading.Thread(target=run, args=item, daemon=True) for item in enumerate(fns)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout)
-    assert not any(thread.is_alive() for thread in threads), "a thread is still blocked"
+    futures = [spawn(fn) for fn in fns]
+    outcomes = []
+    for future in futures:
+        error = future.exception(timeout)
+        outcomes.append(("error", error) if error is not None else ("ok", future.result()))
     return outcomes
