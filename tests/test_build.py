@@ -9,6 +9,7 @@ import pytest
 from module_federation import FederationError, Remote, create_instance
 from module_federation.build import BuildError, build_project
 from module_federation.cli import main
+from module_federation.config import share_installed
 from module_federation.server import serve_in_thread
 
 INICONFIG = importlib.metadata.version("iniconfig")
@@ -126,3 +127,20 @@ def test_a_manifest_file_path_is_an_entry(tmp_path):
     dist = build_project(write_project(tmp_path))
     host = create_instance({"name": "host", "remotes": [Remote(name="inventory", entry=str(dist / "mf-manifest.json"))]})
     assert host.load_remote("inventory/api").report()["level"] == "widget:north"
+
+
+def test_consume_only_without_required_version_uses_the_host_provider(tmp_path):
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.federation]\nname = "consumer"\n'
+        '[tool.federation.exposes]\n"./api" = "api"\n'
+        '[tool.federation.shared.pluggy]\nimport = false\n'
+    )
+    (tmp_path / "api.py").write_text("import pluggy\nVALUE = pluggy.PluginManager")
+    manifest = build_project(tmp_path) / "mf-manifest.json"
+    host = create_instance({
+        "name": "host",
+        "remotes": [Remote("consumer", str(manifest))],
+        "shared": {"pluggy": share_installed("pluggy")},
+    })
+
+    assert host.load_remote("consumer/api").VALUE is sys.modules["pluggy"].PluginManager
