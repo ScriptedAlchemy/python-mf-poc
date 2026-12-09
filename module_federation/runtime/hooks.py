@@ -10,6 +10,7 @@ unchanged counts as "no result".
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from inspect import signature
 from types import SimpleNamespace
 from typing import Any
 
@@ -48,16 +49,29 @@ class SyncHook:
 
 
 class SeriesHook(SyncHook):
+    def _invoke(self, listener: Callable[..., Any], data: tuple[Any, ...]) -> Any:
+        return listener(*data)
+
     def emit(self, *data: Any) -> Any:
         prev: Any = None
         for fn in list(self.listeners):
             if prev is False:
                 return False
-            result = fn(*data)
+            result = self._invoke(fn, data)
             if result is None or (len(data) == 1 and result is data[0]):
                 continue
             prev = result
         return prev
+
+
+class FetchHook(SeriesHook):
+    def _invoke(self, listener: Callable[..., Any], data: tuple[Any, ...]) -> Any:
+        if len(data) == 4:
+            try:
+                signature(listener).bind(*data)
+            except (TypeError, ValueError):
+                return listener(*data[:3])
+        return listener(*data)
 
 
 def check_return_data(original: Any, returned: Any) -> bool:

@@ -9,6 +9,6 @@ shareStrategy = "version-first"
 "./models" = "models"
 
 [tool.federation.shared]
-fastapi = { singleton = true }
-pydantic = { singleton = true, requiredVersion = "^2.0.0" }
-tabulate = { import = "bundled", version = "0.8.10", requiredVersion = "^0.8.0" }
+fastapi = { import = false, singleton = true }
+pydantic = { import = false, singleton = true, requiredVersion = "^2.0.0" }
+tabulate = { import = "bundled", version = "0.8.10", requiredVersion = "^0.8.0", shareScope = "catalog-v2" }

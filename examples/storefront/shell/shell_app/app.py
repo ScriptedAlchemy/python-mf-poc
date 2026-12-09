@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from fastapi import FastAPI
-from pydantic import BaseModel
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, ConfigDict
 
 import module_federation
 from module_federation import Remote
@@ -18,8 +18,8 @@ MOUNTS = {"/catalog": "catalog/routes", "/checkout": "checkout/routes", "/recomm
 
 
 class SwapRequest(BaseModel):
-    name: str
-    entry: str
+    model_config = ConfigDict(extra="forbid")
+    release: str
 
 
 def mount_remotes(app: FastAPI) -> None:
@@ -33,8 +33,11 @@ def mount_remotes(app: FastAPI) -> None:
     app.openapi_schema = None
 
 
-def create_app(remotes: dict[str, str] | None = None) -> FastAPI:
+def create_app(
+    remotes: dict[str, str] | None = None, releases: dict[str, Remote] | None = None
+) -> FastAPI:
     plugin = StorefrontPlugin()
+    allowed_releases = dict(releases or {})
     options = load_config(SHELL_DIR).user_options(remotes=remotes, plugins=[plugin])
     federation = module_federation.create_instance(options)
 
@@ -53,9 +56,12 @@ def create_app(remotes: dict[str, str] | None = None) -> FastAPI:
 
     @app.post("/admin/remotes")
     def swap_remote(swap: SwapRequest) -> dict:
-        federation.register_remotes([Remote(name=swap.name, entry=swap.entry)], force=True)
+        remote = allowed_releases.get(swap.release)
+        if remote is None:
+            raise HTTPException(status_code=404, detail="Unknown remote release")
+        federation.register_remotes([remote], force=True)
         mount_remotes(app)
-        return {"swapped": swap.name, "entry": swap.entry}
+        return {"swapped": remote.name, "release": swap.release}
 
     mount_remotes(app)
     return app

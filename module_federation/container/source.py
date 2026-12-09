@@ -29,9 +29,12 @@ def fetch_text(
     remote_info: RemoteInfo | None,
     code: str,
     args: dict[str, Any],
+    resource_type: str,
+    context: dict[str, Any] | None = None,
 ) -> str:
     init: dict[str, Any] = {"method": "GET", "headers": {}}
-    answered = origin.loader_hook.lifecycle.fetch.emit(url, init, remote_info)
+    resource_context = {**(context or {}), "url": url, "resource_type": resource_type}
+    answered = origin.loader_hook.lifecycle.fetch.emit(url, init, remote_info, resource_context)
     if answered is not None and answered is not False:
         return answered.decode("utf-8") if isinstance(answered, bytes) else str(answered)
     request = urllib.request.Request(url, headers=init["headers"], method=init["method"])
@@ -45,25 +48,35 @@ def fetch_text(
 class Source:
     """Reads files relative to a container's manifest location."""
 
-    def __init__(self, base: str, origin: ModuleFederation | None = None, remote_info: RemoteInfo | None = None) -> None:
+    def __init__(
+        self,
+        base: str,
+        origin: ModuleFederation | None = None,
+        remote_info: RemoteInfo | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> None:
         self.base = base
         self.origin = origin
         self.remote_info = remote_info
+        self.context = context
 
     @classmethod
-    def for_manifest(cls, location: str, origin: ModuleFederation, remote_info: RemoteInfo | None) -> Source:
+    def for_manifest(
+        cls, location: str, origin: ModuleFederation, remote_info: RemoteInfo | None, context: dict[str, Any] | None = None
+    ) -> Source:
         if is_url(location):
-            return cls(urllib.parse.urljoin(location, "."), origin, remote_info)
+            return cls(urllib.parse.urljoin(location, "."), origin, remote_info, context)
         path = Path(location.removeprefix("file://")).resolve()
-        return cls(str(path.parent), origin, remote_info)
+        return cls(str(path.parent), origin, remote_info, context)
 
     def read(self, relative: str, code: str) -> tuple[str, str]:
         """Returns ``(text, origin)``; ``origin`` names the file in tracebacks."""
         if is_url(self.base):
-            url = urllib.parse.urljoin(self.base, relative)
+            url = urllib.parse.urljoin(self.base, urllib.parse.quote(relative))
             assert self.origin is not None
             name = self.remote_info.name if self.remote_info else ""
-            return fetch_text(url, self.origin, self.remote_info, code, {"remoteName": name, "resourceUrl": url}), url
+            args = {"remoteName": name, "resourceUrl": url}
+            return fetch_text(url, self.origin, self.remote_info, code, args, "module", self.context), url
         path = Path(self.base) / relative
         try:
             return path.read_text(encoding="utf-8"), str(path)

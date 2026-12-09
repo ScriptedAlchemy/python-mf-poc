@@ -12,51 +12,93 @@ import tempfile
 import threading
 import time
 import urllib.request
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "shell"))
 
+from module_federation import Remote  # noqa: E402
 from module_federation.build import build_project  # noqa: E402
+from module_federation.cli import main as federation_cli  # noqa: E402
 from module_federation.server import serve_in_thread  # noqa: E402
 
-REMOTES = ("catalog", "catalog_v2", "checkout", "reviews")
-
-
-def free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+REMOTES = ("catalog", "catalog_v2", "checkout", "checkout_v2", "reviews")
 
 
 @dataclass
 class Stack:
     urls: dict[str, str]
-    down_url: str
+    down_socket: socket.socket
     servers: list
 
+    @property
+    def down_url(self) -> str:
+        return f"http://127.0.0.1:{self.down_socket.getsockname()[1]}/mf-manifest.json"
+
     def stop(self) -> None:
+        self.down_socket.close()
         for server in self.servers:
             server.shutdown()
             server.server_close()
 
 
 def start_remotes(workdir: Path) -> Stack:
-    """Serves each remote's dist/ on its own port; checkout is built against the served catalog."""
-    servers, urls = [], {}
-    for name in REMOTES:
-        server, base = serve_in_thread(workdir / name)
-        servers.append(server)
-        urls[name] = f"{base}mf-manifest.json"
-    for name in REMOTES:
-        overrides = {"catalog": urls["catalog"]} if name == "checkout" else None
-        build_project(HERE / name, workdir / name, overrides)
-    return Stack(urls, f"http://127.0.0.1:{free_port()}/mf-manifest.json", servers)
+    stack = Stack({}, socket.socket(), [])
+    try:
+        stack.down_socket.bind(("127.0.0.1", 0))
+        for name in REMOTES:
+            server, base = serve_in_thread(workdir / name)
+            stack.servers.append(server)
+            stack.urls[name] = f"{base}mf-manifest.json"
+        for name in REMOTES:
+            if name == "checkout_v2":
+                status = federation_cli([
+                    "build", "--project", str(HERE / "checkout"), "--out", str(workdir / name),
+                    "--remote", f"catalog={stack.urls['catalog_v2']}",
+                ])
+                if status:
+                    raise RuntimeError("Building the checkout release against catalog v2 failed")
+            else:
+                overrides = {"catalog": stack.urls["catalog"]} if name == "checkout" else None
+                build_project(HERE / name, workdir / name, overrides)
+    except BaseException:
+        stack.stop()
+        raise
+    return stack
 
 
 def shell_remotes(stack: Stack) -> dict[str, str]:
     return {"catalog": stack.urls["catalog"], "checkout": stack.urls["checkout"], "recommendations": stack.down_url}
+
+
+def shell_releases(stack: Stack) -> dict[str, Remote]:
+    return {f"{name}-v2": Remote(name, stack.urls[f"{name}_v2"]) for name in ("catalog", "checkout")}
+
+
+@contextmanager
+def running_shell(app):
+    import uvicorn
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(app, log_level="warning", ws="none"))
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not server.started:
+                if not thread.is_alive() or time.monotonic() >= deadline:
+                    raise RuntimeError("The storefront shell failed to start")
+                time.sleep(0.01)
+            yield f"http://127.0.0.1:{port}"
+        finally:
+            server.should_exit = True
+            thread.join(timeout=10)
+            if thread.is_alive():
+                raise RuntimeError("The storefront shell failed to stop")
 
 
 def _http(method: str, url: str, body: dict | None = None) -> tuple[int, str]:
@@ -71,27 +113,23 @@ def _http(method: str, url: str, body: dict | None = None) -> tuple[int, str]:
 
 def main() -> int:
     import pydantic
-    import uvicorn
 
     import module_federation
-    from module_federation import Remote
     from shell_app import create_app
 
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as resources:
         stack = start_remotes(Path(tmp))
-        app = create_app(shell_remotes(stack))
+        resources.callback(stack.stop)
+        app = create_app(shell_remotes(stack), shell_releases(stack))
         federation = app.state.federation
-        port = free_port()
-        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
-        threading.Thread(target=server.run, daemon=True).start()
-        while not server.started:
-            time.sleep(0.05)
-        shell = f"http://127.0.0.1:{port}"
+        shell = resources.enter_context(running_shell(app))
         order = {"items": [{"sku": "mug", "qty": 3}, {"sku": "rack", "qty": 1200}]}
 
-        def show(method: str, path: str, body: dict | None = None) -> str:
+        def show(method: str, path: str, body: dict | None = None, expected_status: int = 200) -> str:
             status, text = _http(method, shell + path, body)
             print(f"$ {method} {path} -> {status}\n{text}\n")
+            if status != expected_status:
+                raise RuntimeError(f"{method} {path} returned {status}, expected {expected_status}")
             return text
 
         print("== 1. one shell, routes from two remotes ==")
@@ -122,26 +160,32 @@ def main() -> int:
         print("host sys.modules has models/settings/services:", [n for n in ("models", "settings", "services") if n in sys.modules], "\n")
 
         print("== 5. hot swap catalog to v2 without a restart ==")
-        show("POST", "/admin/remotes", {"name": "catalog", "entry": stack.urls["catalog_v2"]})
+        old_catalog = catalog_models.__package__
+        show("POST", "/admin/remotes", {"release": "catalog-v2"})
         show("GET", "/catalog/about")
         show("GET", "/catalog/price-list")
+        show("POST", "/checkout/orders", order)
+        print("catalog v1 namespace still loaded:", old_catalog in sys.modules, "\n")
 
-        print("== 6. a remote that is down degrades through error_load_remote ==")
-        show("GET", "/recommendations/for/mug")
+        print("== 6. swap checkout to the release built against catalog v2 ==")
+        show("POST", "/admin/remotes", {"release": "checkout-v2"})
+        show("POST", "/checkout/orders", order)
+        print("catalog v1 namespace still loaded:", old_catalog in sys.modules, "\n")
+
+        print("== 7. a remote that is down degrades through error_load_remote ==")
+        show("GET", "/recommendations/for/mug", expected_status=503)
         print("fetched by the shell's fetch hook:")
-        for url in app.state.plugin.fetched:
-            print("  ", url)
+        for url, resource_type in app.state.plugin.fetched:
+            print(f"  {resource_type:8} {url}")
         print()
 
-        print("== 7. a strictVersion conflict fails loudly with the MF runtime error ==")
+        print("== 8. a strictVersion conflict fails loudly with the MF runtime error ==")
         federation.register_remotes([Remote(name="reviews", entry=stack.urls["reviews"])])
         try:
             federation.load_remote("reviews/routes")
         except module_federation.FederationError as exc:
             print(f"FederationError: {exc}")
 
-        server.should_exit = True
-        stack.stop()
     return 0
 
 

@@ -29,12 +29,12 @@ class StorefrontPlugin:
     name = "storefront-shell"
 
     def __init__(self) -> None:
-        self.fetched: list[str] = []
+        self.fetched: list[tuple[str, str]] = []
         self.degraded: dict[str, str] = {}
 
-    def fetch(self, url: str, init: dict[str, Any], remote_info: Any) -> None:
+    def fetch(self, url: str, init: dict[str, Any], remote_info: Any, context: dict[str, Any]) -> None:
         init["headers"]["User-Agent"] = "storefront-shell"
-        self.fetched.append(url)
+        self.fetched.append((url, context["resource_type"]))
         return None
 
     def error_load_remote(self, args: dict[str, Any]) -> ModuleType | None:

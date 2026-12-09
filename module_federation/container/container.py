@@ -196,11 +196,16 @@ class Container:
         self.scope.dispose()
 
 
-def load_container(location: str, origin: ModuleFederation, remote_info: RemoteInfo | None = None) -> Container:
+def load_container(
+    location: str,
+    origin: ModuleFederation,
+    remote_info: RemoteInfo | None = None,
+    resource_context: dict[str, Any] | None = None,
+) -> Container:
     """Fetches an mf-manifest.json (URL or path) through ``origin``'s fetch hook and builds its container."""
     args = {"manifestUrl": location, "moduleName": remote_info.name if remote_info else None, "hostName": origin.name}
     if is_url(location):
-        text = fetch_text(location, origin, remote_info, RUNTIME_003, args)
+        text = fetch_text(location, origin, remote_info, RUNTIME_003, args, "manifest", resource_context)
     else:
         try:
             text = Path(location.removeprefix("file://")).read_text(encoding="utf-8")
@@ -210,7 +215,7 @@ def load_container(location: str, origin: ModuleFederation, remote_info: RemoteI
         data = json.loads(text)
     except ValueError as exc:
         coded_error(RUNTIME_013, {"manifestUrl": location}, f"{type(exc).__name__}: {exc}")
-    return Container(Manifest.parse(data, location), Source.for_manifest(location, origin, remote_info))
+    return Container(Manifest.parse(data, location), Source.for_manifest(location, origin, remote_info, resource_context))
 
 
 def manifest_plugin() -> dict[str, Any]:
@@ -220,6 +225,6 @@ def manifest_plugin() -> dict[str, Any]:
         info: RemoteInfo = args["remote_info"]
         if info.type != "manifest" or not isinstance(info.entry, str):
             return None
-        return load_container(info.entry, args["origin"], info)
+        return load_container(info.entry, args["origin"], info, args.get("resource_context"))
 
     return {"name": MANIFEST_PLUGIN_NAME, "load_entry": load_entry}

@@ -1,5 +1,4 @@
-"""The storefront example end to end: remotes built and served over real HTTP,
-the FastAPI shell driven through its test client."""
+"""The storefront example with both shell and remotes served over HTTP."""
 
 import importlib.util
 import sys
@@ -8,10 +7,10 @@ from pathlib import Path
 import pytest
 
 pytest.importorskip("fastapi")
-pytest.importorskip("httpx")
+pytest.importorskip("uvicorn")
 
+import httpx  # noqa: E402
 import pydantic  # noqa: E402
-from fastapi.testclient import TestClient  # noqa: E402
 
 from module_federation import FederationError, Remote  # noqa: E402
 
@@ -33,13 +32,12 @@ def storefront(tmp_path):
     stack = demo.start_remotes(tmp_path)
     from shell_app import create_app
 
-    app = create_app(demo.shell_remotes(stack))
-    with TestClient(app) as client:
-        yield app, client, stack
-    stack.stop()
-    for module in list(app.state.federation.module_cache.values()):
-        if module.remote_entry_exports is not None and hasattr(module.remote_entry_exports, "dispose"):
-            module.remote_entry_exports.dispose()
+    try:
+        app = create_app(demo.shell_remotes(stack), demo.shell_releases(stack))
+        with demo.running_shell(app) as url, httpx.Client(base_url=url, timeout=10) as client:
+            yield app, client, stack
+    finally:
+        stack.stop()
 
 
 def test_shell_serves_routes_from_both_remotes(storefront):
