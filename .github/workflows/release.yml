@@ -2,7 +2,7 @@ name: Release
 
 # Run it by hand from the Actions tab or with `gh workflow run release.yml`.
 # It publishes the version in pyproject.toml through PyPI Trusted Publishing,
-# so no API token is stored anywhere. See docs/releasing.md for the one-time
+# so no API token is stored anywhere. See AGENTS.md for the one-time
 # setup on PyPI.
 
 on:
