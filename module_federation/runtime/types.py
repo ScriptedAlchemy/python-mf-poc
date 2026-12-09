@@ -6,9 +6,12 @@ and the share scope stores the same record objects every container sees.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields
 from typing import Any, Literal, Protocol, Union
+
+from .errors import LOG_CATEGORY, FederationError
 
 DEFAULT_SCOPE = "default"
 
@@ -20,23 +23,40 @@ Factory = Callable[[], Any]
 SharedGetter = Callable[[], Factory]
 
 
+class CircularLoading(FederationError):
+    """Waiting for ``loading`` would never end: its acquisition waits, directly or not, on the caller."""
+
+    def __init__(self, message: str, loading: Loading) -> None:
+        super().__init__(f"{LOG_CATEGORY}: {message}")
+        self.loading = loading
+
+
 class Loading:
     """The JS ``loading: Promise``: one acquisition, run at most once, outcome kept.
 
-    A failed acquisition stays failed; callers get the same exception again.
+    The first thread to ask for the result runs the acquisition. Any other
+    thread waits for that run and holds no lock while it waits. A failed
+    acquisition stays failed; callers get the same exception again.
     """
 
-    __slots__ = ("_fn", "_state", "_value", "__weakref__")
+    __slots__ = ("_fn", "_state", "_value", "_owner", "_done", "__weakref__")
+
+    # Which Loading each blocked thread waits on. Together with each Loading's
+    # owner this is the wait-for graph a new waiter checks for a cycle.
+    _graph = threading.Lock()
+    _blocked: dict[int, Loading] = {}
 
     def __init__(self, fn: Callable[[], Any]) -> None:
-        self._fn = fn
+        self._fn: Callable[[], Any] | None = fn
         self._state = "pending"
         self._value: Any = None
+        self._owner: int | None = threading.get_ident()
+        self._done = threading.Event()
 
     @classmethod
     def resolved(cls, value: Any) -> Loading:
         done = cls(lambda: value)
-        done._state, done._value = "fulfilled", value
+        done._settle("fulfilled", value)
         return done
 
     @property
@@ -52,18 +72,50 @@ class Loading:
             return self._value
         if self._state == "rejected":
             raise self._value
-        if self._state == "running":
-            from .errors import error
+        me = threading.get_ident()
+        with Loading._graph:
+            run = self._state == "pending"
+            wait = self._state == "running"
+            if run:
+                self._state, self._owner = "running", me
+            elif wait:
+                owner = self._owner
+                if owner == me:
+                    raise CircularLoading(
+                        "Circular shared acquisition: a shared getter requested its own share.", self
+                    )
+                while (blocker := Loading._blocked.get(owner)) is not None:
+                    owner = blocker._owner
+                    if owner == me:
+                        raise CircularLoading(
+                            "Circular acquisition across threads: this thread would wait for an "
+                            "acquisition that is waiting for this thread.",
+                            self,
+                        )
+                Loading._blocked[me] = self
+        if run:
+            assert self._fn is not None
+            try:
+                value = self._fn()
+            except BaseException as exc:
+                self._settle("rejected", exc)
+                raise
+            self._settle("fulfilled", value)
+            return value
+        if wait:
+            try:
+                self._done.wait()
+            finally:
+                with Loading._graph:
+                    del Loading._blocked[me]
+        return self.result()
 
-            error("Circular shared acquisition: a shared getter requested its own share.")
-        self._state = "running"
-        try:
-            self._value = self._fn()
-        except BaseException as exc:
-            self._state, self._value = "rejected", exc
-            raise
-        self._state = "fulfilled"
-        return self._value
+    def _settle(self, state: str, value: Any) -> None:
+        self._fn = None
+        self._value = value
+        self._state = state
+        self._owner = None
+        self._done.set()
 
 
 @dataclass
