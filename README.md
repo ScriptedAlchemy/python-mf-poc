@@ -1,49 +1,81 @@
-# python-mf-poc
+# python-mf-poc / python-federation
 
 ## Question
 
-Can the Module Federation **container protocol** (`init(share_scope)` / `get(module) → factory`, shared-scope version negotiation + singletons, runtime remote loading) be recreated in Python with a short, stdlib-first design?
+Can the Module Federation container protocol ship as a **pip-installable** Python package where remotes are plain modules and hosts are config + one API call?
 
 ## Design
 
-Potato-mode runtime (Python 3.11+, stdlib only for the path we run):
+Distribution name: **`python-federation`** (`pyfederation` is taken on PyPI). Import: `python_federation`. CLI: `pyfederation`.
 
-1. **Remote** serves `mf-manifest.json` + module **source** over `http.server`.
-2. **Host** fetches the manifest, builds a `RemoteContainer`, calls `init(share_scope)`, then `get("remote.widget")()`.
-3. **Share scope** is `{pkg: {version: {get, loaded, from, module}}}`. Highest compatible version wins; `singleton` keeps one instance.
-4. **Loader** uses `importlib` (`ModuleSpec`, custom `Loader`) to `exec` URL source. No wheel installs.
-5. **Shadowing** via `contextvars` + a `sys.meta_path` finder so the same import name can resolve differently per container.
-6. **Discovery** tries entry-point group `python_mf.remotes`, else `examples/host/remotes.json`. Entry points need an installed distribution — **this repo has no packaging layer yet**; use `--manifest` or the JSON config.
+1. Declare federation in `[tool.federation]` (pyproject.toml).
+2. `pyfederation build` writes `mf-manifest.json` / `.federation/registry.json`.
+3. `pyfederation serve` builds and HTTP-serves a remote project (stdlib `http.server`).
+4. Host: `Federation.load()` → `shared()` / `get(remote, expose)`.
+5. Remote modules: **zero** federation imports — plain `import mathutil`.
 
-Scenario: one host, one remote, shared `mathutil` (host `1.1.0` vs remote `1.0.0`), exposed `remote.widget`, plus non-shared `theme` for per-container shadowing.
+Runtime still mirrors JS MF: `init(share_scope)`, `get → factory`, semver-ish shared negotiation, singleton dedup, contextvar import shadowing.
 
-See `docs/findings.md` and `docs/proof/` for runtime evidence.
+### Config sketch
 
-## How to run
+```toml
+[tool.federation]
+name = "remote_app"
+version = "1.0.0"
 
-From the repo root (so `python_mf` is importable):
+[tool.federation.exposes]
+"remote.widget" = "widget"
 
-```bash
-# terminal 1 — remote
-python3 -m python_mf remote --port 8765
+[tool.federation.shared.mathutil]
+version = "1.0.0"
+requiredVersion = "^1.0.0"
+singleton = true
+eager = false
+module = "mathutil"
 
-# terminal 2 — host
-python3 -m python_mf host --manifest http://127.0.0.1:8765/mf-manifest.json
+# host also sets:
+# [tool.federation.remotes]
+# remote_app = "http://127.0.0.1:8765/mf-manifest.json"
 ```
 
-Or one-shot test (spawns the server on a free port):
+## Quickstart
 
 ```bash
-python3 -m unittest tests.test_e2e -v
+# install the library (editable)
+pip install -e .
+
+# remote: build + serve
+pyfederation serve --project examples/remote --port 8765
+
+# host (another shell): one-call API
+python examples/host/host_app/app.py
+# or:
+pyfederation run --project examples/host --remote remote_app --expose remote.widget
 ```
+
+Optional entry-point discovery after installing the example host:
+
+```bash
+pip install -e ./examples/host
+# declares python_federation.remotes → host_app.remotes:REMOTE_APP
+```
+
+Without that install, `[tool.federation.remotes]` in the host pyproject is enough.
+
+## Proof
+
+```bash
+python -m unittest tests.test_e2e -v
+```
+
+Logs: `docs/proof/`. Notes: `docs/findings.md`.
 
 ## Layout
 
 ```
-python_mf/          # runtime (container, share scope, loader, shadow, host, remote server)
-examples/remote/    # manifest + remote modules
-examples/host/      # host mathutil/theme + remotes.json
-tests/test_e2e.py
-docs/findings.md
-docs/proof/
+python_federation/   # installable runtime + CLI
+examples/remote/     # config + plain modules
+examples/host/       # config + Federation.load app
+tests/
+docs/
 ```

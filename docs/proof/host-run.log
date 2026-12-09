@@ -1,15 +1,5 @@
-INFO python_mf.share: loaded shared mathutil@1.1.0 from host (id=140261779415072)
-[host] loaded remote manifest from http://127.0.0.1:8765/mf-manifest.json
-INFO python_mf.container: init remote_app@1.0.0 into share scope (1 shared)
-[host] container.init(share_scope) ok for remote_app@1.0.0
-[host] container.get('remote.widget') -> factory
-INFO python_mf.loader: fetching module remote.widget from http://127.0.0.1:8765/modules/remote/widget.py
-[host] factory() executed exposed module
-[host] widget.render() => 'widget(add= 5, mul=20, math=mathutil-host-1.1.0)'
-[host] mathutil INSTANCE_ID=mathutil-host-1.1.0 id(module)=140261779415072
-[remote via widget] mathutil INSTANCE_ID=mathutil-host-1.1.0 id(module)=140261779415072
+[host] init ok; shared mathutil INSTANCE_ID=mathutil-host-1.1.0 id=139800334412560
+[host] get(remote_app, remote.widget) ok
+[host] widget.render() => 'widget(add=5, mul=20, math=mathutil-host-1.1.0)'
+[remote via widget] mathutil INSTANCE_ID=mathutil-host-1.1.0 id=139800334412560
 [proof] shared mathutil deduped to ONE instance: True
-INFO python_mf.loader: fetching module theme from http://127.0.0.1:8765/modules/theme.py
-[host] theme.label() => 'theme-from-host'
-[remote] theme.label() => 'theme-from-remote'
-[proof] per-container shadowing (theme differs): True

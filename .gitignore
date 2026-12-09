@@ -7,3 +7,6 @@ __pycache__/
 *.egg
 dist/
 build/
+.federation/
+examples/**/mf-manifest.json
+examples/**/.federation/

@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 from .semver import Version, pick_highest_compatible, satisfies
 
-log = logging.getLogger("python_mf.share")
+log = logging.getLogger("python_federation.share")
 
 # share_scope[pkg][version] = {get, loaded, from, module?}
 ShareEntry = dict[str, Any]
@@ -69,7 +69,7 @@ def resolve_shared(
     if chosen is None:
         chosen = str(max(Version.parse(v) for v in versions))
         warnings.warn(
-            f"python_mf: no version of {name!r} satisfies requiredVersion={required_version!r}; "
+            f"python_federation: no version of {name!r} satisfies requiredVersion={required_version!r}; "
             f"using {chosen} (available={versions})",
             RuntimeWarning,
             stacklevel=2,
@@ -78,7 +78,7 @@ def resolve_shared(
         for v, entry in bucket.items():
             if not satisfies(v, required_version):
                 warnings.warn(
-                    f"python_mf: shared {name}@{v} from {entry.get('from')} "
+                    f"python_federation: shared {name}@{v} from {entry.get('from')} "
                     f"does not satisfy requiredVersion={required_version!r}",
                     RuntimeWarning,
                     stacklevel=2,
@@ -92,7 +92,7 @@ def resolve_shared(
             if e.get("loaded") and e.get("module") is not None:
                 if v != chosen:
                     warnings.warn(
-                        f"python_mf: singleton {name}: reusing already-loaded {v} "
+                        f"python_federation: singleton {name}: reusing already-loaded {v} "
                         f"(wanted {chosen}, required={required_version!r})",
                         RuntimeWarning,
                         stacklevel=2,
