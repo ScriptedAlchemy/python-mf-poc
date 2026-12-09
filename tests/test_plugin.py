@@ -170,9 +170,10 @@ def test_discovery_loads_only_the_plugin_entry_point_group(monkeypatch):
 
 
 def test_configured_plugin_runs_on_its_host(tmp_path, monkeypatch):
-    from module_federation import Remote, create_instance
+    from module_federation import create_instance
+    from module_federation.build import build_project
     from module_federation.config import load_config
-    from support import StaticContainer
+    from module_federation.server import serve_in_thread
 
     (tmp_path / "pyproject.toml").write_text(
         '[tool.federation]\nname = "host"\n'
@@ -195,14 +196,25 @@ def test_configured_plugin_runs_on_its_host(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(tmp_path))
     import host_plugin
 
-    opts = load_config(tmp_path).user_options(remotes={"child": "replacement"})
-    assert opts.remotes[0].entry == "replacement"
-    assert opts.remotes[0].alias == "alias"
-    assert opts.remotes[0].share_scope == "isolated"
-    opts.remotes[0] = Remote("child", StaticContainer({"./value": lambda: 3}), alias="alias", type="module")
-    host = create_instance(opts)
-    assert host.load_remote("alias/value") == 3
-    assert host_plugin.events == ["host", ("from-config", "host", "alias/value")]
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    (remote / "pyproject.toml").write_text(
+        '[tool.federation]\nname = "child"\n[tool.federation.exposes]\n"./value" = "value"\n'
+    )
+    (remote / "value.py").write_text("value = 3\n")
+    server, base = serve_in_thread(build_project(remote))
+    try:
+        entry = f"{base}mf-manifest.json"
+        opts = load_config(tmp_path).user_options(remotes={"child": entry})
+        assert opts.remotes[0].entry == entry
+        assert opts.remotes[0].alias == "alias"
+        assert opts.remotes[0].share_scope == "isolated"
+        host = create_instance(opts)
+        assert host.load_remote("alias/value").value == 3
+        assert host_plugin.events == ["host", ("from-config", "host", "alias/value")]
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_shipped_plugin_runs_only_on_its_container(tmp_path, monkeypatch):
