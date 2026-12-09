@@ -13,10 +13,11 @@ import pickle
 import sys
 import threading
 import types
+from pathlib import Path
 
 import pytest
 
-from module_federation import Remote, Shared, create_instance
+from module_federation import LoadShareExtraOptions, Remote, Shared, create_instance
 from module_federation.container import Manifest, ManifestShared, OwnedModule
 
 try:
@@ -253,3 +254,59 @@ def test_removing_a_remote_purges_its_modules(world):
 def test_known_gap_bare_import_module_uses_the_real_import_system(world):
     # importlib.import_module("name") bypasses __import__, so it finds the host's module.
     assert both(world[1], lambda m: m.dyn_bare(), "HOST-dyn")
+
+
+@pytest.mark.parametrize(
+    "container_scope,host_scope,provider_scope,published",
+    [
+        ("default", "default", "extra", True),
+        ("default", ["default", "extra"], "extra", True),
+        ("default", ["default", "unrelated"], "extra", False),
+        (["default", "local"], "default", "local", True),
+        (["default", "local"], ["default", "other"], "local", True),
+        (["default", "local"], ["default", "extra"], ["local", "extra"], True),
+    ],
+)
+def test_manifest_provider_scopes_join_the_host(tmp_path, container_scope, host_scope, provider_scope, published):
+    manifest_path = write_container(tmp_path, "remote", "1.0.0", False, False)
+    path = Path(manifest_path)
+    manifest = json.loads(path.read_text())
+    manifest["metaData"]["shareScope"] = container_scope
+    manifest["shared"][0]["shareScope"] = provider_scope
+    path.write_text(json.dumps(manifest))
+    host = create_instance({
+        "name": "host",
+        "remotes": [Remote("remote", manifest_path, share_scope=host_scope)],
+    })
+
+    assert host.load_remote("remote/slow").NAME == "remote-theme"
+    for scope in provider_scope if isinstance(provider_scope, list) else [provider_scope]:
+        factory = host.load_share("mathutil", LoadShareExtraOptions(custom_share_info={
+            "scope": [scope], "share_config": {"required_version": False},
+        }))
+        if published:
+            assert factory().PROVIDER == "remote"
+        else:
+            assert factory is False
+    assert host.load_remote("remote/widget").mathutil.PROVIDER == "remote"
+
+
+def test_additional_scope_initialization_dispatches_to_a_remote_with_an_array_scope(tmp_path):
+    dependency = write_container(tmp_path, "dependency", "2.0.0", False, False)
+    dep_path = tmp_path / "dependency" / "mf-manifest.json"
+    manifest = json.loads(dep_path.read_text())
+    manifest["shared"][0]["shareScope"] = "extra"
+    dep_path.write_text(json.dumps(manifest))
+
+    parent = write_container(tmp_path, "parent", "1.0.0", False, False)
+    parent_path = tmp_path / "parent" / "mf-manifest.json"
+    manifest = json.loads(parent_path.read_text())
+    manifest["shared"][0]["shareScope"] = "extra"
+    manifest["remotes"] = [{
+        "federationContainerName": "dependency", "entry": dependency, "shareScope": ["extra", "other"],
+    }]
+    parent_path.write_text(json.dumps(manifest))
+    host = create_instance({"name": "host", "remotes": [Remote("parent", parent)]})
+
+    host.load_remote("parent/slow")
+    assert set(host.share_scope_map["extra"]["mathutil"]) == {"1.0.0", "2.0.0"}
