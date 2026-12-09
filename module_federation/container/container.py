@@ -34,7 +34,7 @@ from ..runtime.types import (
     UserOptions,
 )
 from .manifest import Manifest, ManifestShared
-from .scope import ContainerScope
+from .scope import ContainerScope, is_initializing
 from .source import Source, fetch_text, is_url
 
 MANIFEST_PLUGIN_NAME = "python-manifest-loader"
@@ -46,6 +46,8 @@ class Container:
         self.name = manifest.name
         self.source = source
         self._consumes = {s.name: s for s in manifest.shared}
+        self._consumed: dict[str, ModuleType] = {}
+        self._init_tokens: dict[str, InitToken] = {}
         self._providers: dict[str, SharedGetter] = {}
         provided: dict[str, Shared] = {}
         for share in manifest.shared:
@@ -76,11 +78,9 @@ class Container:
             manifest.modules,
             lambda file: source.read(file, RUNTIME_008),
             self.instance,
-            set(self._consumes),
+            self._consumes,
             self._consume,
         )
-        self._init_tokens: dict[str, InitToken] = {}
-        self._consumed: dict[str, ModuleType] = {}
 
     @property
     def exposes(self) -> list[str]:
@@ -104,56 +104,56 @@ class Container:
         init_scope: InitScope | None = None,
         remote_entry_init_options: RemoteEntryInitOptions | None = None,
     ) -> None:
-        with federation_lock:
-            instance = self.instance
-            instance.init_options(UserOptions(name=instance.options.name, remotes=[]))
-            host_keys = remote_entry_init_options.share_scope_keys if remote_entry_init_options else None
-            host_map = remote_entry_init_options.share_scope_map if remote_entry_init_options else None
-            own_key = self.manifest.share_scope
-            if not isinstance(own_key, list):
-                key = own_key or DEFAULT_SCOPE
-                if isinstance(host_keys, list) and host_map is not None:
-                    for host_key in host_keys:
-                        if host_map.get(host_key) is None:
-                            host_map[host_key] = {}
-                        instance.init_share_scope_map(host_key, host_map[host_key], host_map)
-                else:
-                    instance.init_share_scope_map(key, share_scope, host_map or {})
-                keys = [key]
-            else:
-                for key in own_key:
-                    if not host_keys or host_map is None:
-                        instance.init_share_scope_map(key, share_scope, host_map or {})
-                        continue
-                    if host_map.get(key) is None:
-                        host_map[key] = {}
-                    instance.init_share_scope_map(key, host_map[key], host_map)
-                keys = list(own_key)
-            additional = []
-            if host_map is not None:
-                declared = dict.fromkeys(
-                    key for name in self._providers for key in array_options(self._consumes[name].share_scope)
-                )
-                for key in declared:
-                    if key in keys or (isinstance(host_keys, list) and key not in host_keys):
-                        continue
-                    if not isinstance(host_keys, list) or isinstance(own_key, list):
-                        instance.init_share_scope_map(key, host_map.setdefault(key, {}), host_map)
-                    additional.append(key)
+        instance = self.instance
+        instance.init_options(UserOptions(name=instance.options.name, remotes=[]))
+        host_keys = remote_entry_init_options.share_scope_keys if remote_entry_init_options else None
+        host_map = remote_entry_init_options.share_scope_map if remote_entry_init_options else None
 
-            init_scope = init_scope if init_scope is not None else []
-            for key in [*keys, *additional]:
-                # __webpack_require__.I: its own init token guards against init cycles
-                token = self._init_tokens.get(key)
-                if token is None:
-                    token = self._init_tokens[key] = InitToken(from_=instance.name)
-                if any(t is token for t in init_scope):
+        def host_scope(key: str) -> ShareScope:
+            with federation_lock:
+                if host_map.get(key) is None:
+                    host_map[key] = {}
+                return host_map[key]
+
+        own_key = self.manifest.share_scope
+        if not isinstance(own_key, list):
+            key = own_key or DEFAULT_SCOPE
+            if isinstance(host_keys, list) and host_map is not None:
+                for host_key in host_keys:
+                    instance.init_share_scope_map(host_key, host_scope(host_key), host_map)
+            else:
+                instance.init_share_scope_map(key, share_scope, host_map or {})
+            keys = [key]
+        else:
+            for key in own_key:
+                if not host_keys or host_map is None:
+                    instance.init_share_scope_map(key, share_scope, host_map or {})
+                else:
+                    instance.init_share_scope_map(key, host_scope(key), host_map)
+            keys = list(own_key)
+        additional = []
+        if host_map is not None:
+            declared = dict.fromkeys(
+                key for name in self._providers for key in array_options(self._consumes[name].share_scope)
+            )
+            for key in declared:
+                if key in keys or (isinstance(host_keys, list) and key not in host_keys):
                     continue
-                init_scope.append(token)
-                instance.initialize_sharing(
-                    key, init_scope=init_scope, strategy=instance.options.share_strategy, from_="build",
-                    context={"share_scope_dispatch": "declared"} if key in additional else None,
-                )
+                if not isinstance(host_keys, list) or isinstance(own_key, list):
+                    instance.init_share_scope_map(key, host_map.setdefault(key, {}), host_map)
+                additional.append(key)
+
+        init_scope = init_scope if init_scope is not None else []
+        for key in [*keys, *additional]:
+            # __webpack_require__.I: its own init token guards against init cycles
+            token = self._init_tokens.setdefault(key, InitToken(from_=instance.name))
+            if any(t is token for t in init_scope):
+                continue
+            init_scope.append(token)
+            instance.initialize_sharing(
+                key, init_scope=init_scope, strategy=instance.options.share_strategy, from_="build",
+                context={"share_scope_dispatch": "declared"} if key in additional else None,
+            )
 
     def get(self, expose: str) -> Factory | None:
         local = self.manifest.exposes.get(expose) or self.manifest.exposes.get(f"./{expose}")
@@ -166,31 +166,30 @@ class Container:
         consumed = self._consumed.get(pkg_name)
         if consumed is not None:
             return consumed
-        with federation_lock:
-            consumed = self._consumed.get(pkg_name)
-            if consumed is not None:
-                return consumed
-            share = self._consumes[pkg_name]
-            getter = self._providers.get(pkg_name)
-            config = share.share_config()
+        share = self._consumes[pkg_name]
+        getter = self._providers.get(pkg_name)
+        config = share.share_config()
+        if getter is None:
+            config.setdefault("required_version", False)
+        custom = {
+            "scope": share.share_scope if isinstance(share.share_scope, list) else [share.share_scope],
+            "share_config": config,
+            "strategy": self.instance.options.share_strategy,
+        }
+        factory = self.instance.load_share(
+            pkg_name,
+            LoadShareExtraOptions(custom_share_info=custom, context={"trigger": "build", "module_id": pkg_name}),
+        )
+        if factory is False:
             if getter is None:
-                config.setdefault("required_version", False)
-            custom = {
-                "scope": share.share_scope if isinstance(share.share_scope, list) else [share.share_scope],
-                "share_config": config,
-                "strategy": self.instance.options.share_strategy,
-            }
-            factory = self.instance.load_share(
-                pkg_name,
-                LoadShareExtraOptions(custom_share_info=custom, context={"trigger": "build", "module_id": pkg_name}),
-            )
-            if factory is False:
-                if getter is None:
-                    coded_error(RUNTIME_012, {"shareKey": pkg_name})
-                factory = getter()
-            module = factory()
-            self._consumed[pkg_name] = module
+                coded_error(RUNTIME_012, {"shareKey": pkg_name})
+            factory = getter()
+        module = factory()
+        # A module that is still executing is not cached, so the next thread reaches it through
+        # the import system and waits for it there.
+        if is_initializing(module):
             return module
+        return self._consumed.setdefault(pkg_name, module)
 
     def dispose(self) -> None:
         self.scope.dispose()

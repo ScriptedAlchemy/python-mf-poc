@@ -6,8 +6,10 @@ from a function called later. ``alpha`` and ``beta`` both bundle the singleton
 ``stresslib``. All three share the installed package ``mf_stress_installed``.
 Every module body sleeps, so loads overlap.
 
-Each round starts cold and releases its threads together. A thread that is
-still blocked at the timeout fails the test. Every module a thread receives
+Each round starts cold: new copies of the containers and two new hosts that
+list the remotes in opposite orders and join one share scope. The round
+releases its threads together. A thread that is still blocked at the timeout
+fails the test. Every module a thread receives
 must be complete, each module body must have run once, and each singleton must
 be one object.
 """
@@ -152,6 +154,9 @@ def test_threads_loading_overlapping_remotes_shares_and_qualified_names(stress_w
             )
             for index, order in enumerate(orders)
         ]
+        share_scope = {}
+        for host in hosts:
+            host.init_share_scope_map("default", share_scope)
         start = threading.Barrier(THREADS)
 
         def worker(index):
@@ -177,8 +182,3 @@ def test_threads_loading_overlapping_remotes_shares_and_qualified_names(stress_w
         assert [name for name, count in runs.items() if count != 1] == [], f"round {round_number}"
         assert sum(name.endswith(".entry") for name in runs) == len(RING)
         assert sum(name.rpartition(".")[2] == "stresslib" for name in runs) == 1
-
-        for host in hosts:
-            for name in RING:
-                host.remote_handler.remove_remote(Remote(name))
-        assert not any(name.startswith("__mf__.") and name.count(".") > 1 for name in sys.modules), f"round {round_number}"

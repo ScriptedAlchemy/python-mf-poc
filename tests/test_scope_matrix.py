@@ -504,6 +504,26 @@ def test_a_failed_module_leaves_no_trace_and_can_be_retried(tmp_path):
     assert widget.load() == "recovered"
 
 
+def test_a_scope_released_while_a_module_executes_fails_that_import(tmp_path, import_events):
+    entry = write_import_fixture(
+        tmp_path / "swapped",
+        {"widget.py": "from mf_test_import_events import started, finish\nstarted.set()\nassert finish.wait(10)\n"},
+        {"./widget": "widget"},
+        name="swapped",
+    )
+    host = create_instance({"name": "host", "remotes": [Remote("swapped", str(entry))]})
+    factory = host.load_remote("swapped/widget", load_factory=False)
+    prefix = host.module_cache["swapped"].remote_entry_exports.scope.prefix
+
+    running = spawn(factory)
+    assert import_events.started.wait(5)
+    host.register_remotes([Remote("swapped", StaticContainer({}), type="module")], force=True)
+    import_events.finish.set()
+    with pytest.raises(ImportError, match="released"):
+        running.result(timeout=5)
+    assert not any(name == prefix or name.startswith(prefix + ".") for name in sys.modules)
+
+
 IMPORTLIB_USER = """
 import importlib
 import importlib.util
