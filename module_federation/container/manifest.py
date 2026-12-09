@@ -51,6 +51,7 @@ class ManifestRemote:
     name: str
     entry: str
     alias: str | None = None
+    share_scope: str | list[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -92,7 +93,9 @@ class Manifest:
                     for s in data["shared"]
                 ],
                 remotes=[
-                    ManifestRemote(name=r["federationContainerName"], entry=r["entry"], alias=r.get("alias"))
+                    ManifestRemote(
+                        name=r["federationContainerName"], entry=r["entry"], alias=r.get("alias"), share_scope=r.get("shareScope")
+                    )
                     for r in data["remotes"]
                 ],
                 modules={m["name"]: OwnedModule(m["name"], m["file"], bool(m["package"])) for m in python["modules"]},
@@ -132,7 +135,13 @@ class Manifest:
                 for s in self.shared
             ],
             "remotes": [
-                {"federationContainerName": r.name, "moduleName": "*", "alias": r.alias or r.name, "entry": r.entry}
+                {
+                    "federationContainerName": r.name,
+                    "moduleName": "*",
+                    "alias": r.alias or r.name,
+                    "entry": r.entry,
+                    **({"shareScope": r.share_scope} if r.share_scope is not None else {}),
+                }
                 for r in self.remotes
             ],
             "exposes": [

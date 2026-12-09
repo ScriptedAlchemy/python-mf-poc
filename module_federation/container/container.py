@@ -18,6 +18,7 @@ from ..config import installed_version, semver_from_pep440
 from ..runtime.core import ModuleFederation
 from ..runtime.errors import RUNTIME_003, RUNTIME_008, RUNTIME_012, RUNTIME_013, coded_error
 from ..runtime.global_state import federation_lock, set_global_federation_instance
+from ..runtime.share_utils import array_options
 from ..runtime.types import (
     DEFAULT_SCOPE,
     Factory,
@@ -60,7 +61,7 @@ class Container:
                 name=manifest.name,
                 id=f"{manifest.name}@{manifest.version}",
                 version=manifest.version,
-                remotes=[Remote(name=r.name, alias=r.alias, entry=r.entry) for r in manifest.remotes],
+                remotes=[Remote(name=r.name, alias=r.alias, entry=r.entry, share_scope=r.share_scope) for r in manifest.remotes],
                 shared=provided,
                 share_strategy=manifest.share_strategy,  # type: ignore[arg-type]
                 plugins=[manifest_plugin()],
@@ -125,8 +126,20 @@ class Container:
                         host_map[key] = {}
                     instance.init_share_scope_map(key, host_map[key], host_map)
                 keys = list(own_key)
+            additional = []
+            if host_map is not None:
+                declared = dict.fromkeys(
+                    key for name in self._providers for key in array_options(self._consumes[name].share_scope)
+                )
+                for key in declared:
+                    if key in keys or (isinstance(host_keys, list) and key not in host_keys):
+                        continue
+                    if not isinstance(host_keys, list) or isinstance(own_key, list):
+                        instance.init_share_scope_map(key, host_map.setdefault(key, {}), host_map)
+                    additional.append(key)
+
             init_scope = init_scope if init_scope is not None else []
-            for key in keys:
+            for key in [*keys, *additional]:
                 # __webpack_require__.I: its own init token guards against init cycles
                 token = self._init_tokens.get(key)
                 if token is None:
@@ -135,7 +148,8 @@ class Container:
                     continue
                 init_scope.append(token)
                 instance.initialize_sharing(
-                    key, init_scope=init_scope, strategy=instance.options.share_strategy, from_="build"
+                    key, init_scope=init_scope, strategy=instance.options.share_strategy, from_="build",
+                    context={"share_scope_dispatch": "declared"} if key in additional else None,
                 )
 
     def get(self, expose: str) -> Factory | None:
