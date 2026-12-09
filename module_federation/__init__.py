@@ -1,14 +1,3 @@
-"""module-federation — Module Federation container protocol for Python."""
+"""Module Federation for Python: a port of @module-federation/runtime-core."""
 
-__version__ = "0.2.0"
-
-from .container import RemoteContainer
-from .runtime import Federation
-from .share_scope import create_share_scope
-
-__all__ = [
-    "Federation",
-    "RemoteContainer",
-    "create_share_scope",
-    "__version__",
-]
+__version__ = "0.3.0"

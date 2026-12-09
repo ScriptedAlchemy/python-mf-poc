@@ -1,0 +1,57 @@
+"""Port of runtime-core src/global.ts: the process-wide ``__FEDERATION__`` object."""
+
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+from .errors import warn
+from .types import Loading, ShareScopeMap
+
+if TYPE_CHECKING:
+    from .core import ModuleFederation
+
+# Guards share-scope mutation, share resolution and container module execution,
+# the way the import lock guards sys.modules. Re-entrant because a shared getter
+# or a remote module may import another federated module.
+federation_lock = threading.RLock()
+
+
+@dataclass
+class Federation:
+    global_plugins: list[Any] = field(default_factory=list)
+    instances: list[ModuleFederation] = field(default_factory=list)
+    share: dict[str, ShareScopeMap] = field(default_factory=dict)
+
+
+FEDERATION = Federation()
+
+# __GLOBAL_LOADING_REMOTE_ENTRY__: one entry load per (remote name, entry), shared by every instance.
+global_loading: dict[str, Loading] = {}
+
+
+def reset_federation_global_info() -> None:
+    with federation_lock:
+        FEDERATION.global_plugins.clear()
+        FEDERATION.instances.clear()
+        FEDERATION.share.clear()
+        global_loading.clear()
+
+
+def set_global_federation_instance(instance: ModuleFederation) -> None:
+    FEDERATION.instances.append(instance)
+
+
+def register_global_plugins(plugins: list[Any]) -> None:
+    from .plugin import plugin_name
+
+    for plugin in plugins:
+        if any(plugin_name(p) == plugin_name(plugin) for p in FEDERATION.global_plugins):
+            warn(f"The plugin {plugin_name(plugin)} has been registered.")
+        else:
+            FEDERATION.global_plugins.append(plugin)
+
+
+def get_global_host_plugins() -> list[Any]:
+    return FEDERATION.global_plugins

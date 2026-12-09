@@ -1,8 +1,0 @@
-test_remote_build_writes_manifest (tests.test_e2e.BuildTests.test_remote_build_writes_manifest) ... ok
-test_config_cli_path_dedups_shared (tests.test_e2e.E2EFederationTests.test_config_cli_path_dedups_shared) ... ok
-test_caret_and_pick (tests.test_e2e.SemverTests.test_caret_and_pick) ... ok
-
-----------------------------------------------------------------------
-Ran 3 tests in 0.504s
-
-OK
