@@ -15,6 +15,8 @@ python tools/oracle/replay.py . tools/oracle/oracle-sparse.json
 
 Both recordings match: semver 464/464, remote id matching 11/11, and 400/400 sharing scenarios in each file. `tests/test_oracle.py` runs both under pytest.
 
+Python 3.12 with the example dependencies passed 281 tests and skipped the PEP 810 test. Python 3.15 with pytest passed 274 tests and skipped the storefront suite.
+
 Two kinds of defects showed up only under the oracle:
 
 - **JS truthiness.** An empty object or array is truthy in JS and falsy in Python. The port first replaced an existing but empty host share scope with a new dict, so a remote initialized earlier stopped sharing the host's scope. The fix is `js_falsy` and identity checks wherever upstream tests an object. `oracle-sparse.json` exists because the first recording never produced that shape. Its generator seeds were so correlated that every scenario had three instances.
@@ -28,7 +30,7 @@ An `import` statement is synchronous, and a running asyncio loop cannot be re-en
 - A provider's `loading` promise becomes a `Loading` that runs at most once and keeps its outcome. A failed acquisition stays failed and raises the same exception again, as the cached rejected promise does in JS.
 - `aload_remote` and `aload_share` run the synchronous call in `asyncio.to_thread`.
 
-One re-entrant lock, `federation_lock`, guards share-scope changes, share resolution, entry loading, container init and container module execution, much as the import lock guards `sys.modules`. Where JS coalesces two overlapping loads through one pending promise, the second thread here waits on the lock and then sees the settled result. `tests/test_sharing_concurrency.py` checks that with threads: one getter call, one factory or one failure for every caller, and no retry.
+One re-entrant lock, `federation_lock`, guards share-scope changes, share resolution, entry loading, container initialization, and immediate and deferred factory execution. Where JS coalesces overlapping federation loads through one pending promise, the second thread waits on the lock and sees the settled result. `tests/test_sharing_concurrency.py` verifies that callers share one getter acquisition and one result or failure.
 
 ## Module isolation: the Hybrid scope
 
@@ -54,7 +56,7 @@ A JS container keeps its modules in its own `__webpack_require__` cache. Python 
 | pickle a class defined in a remote | fail | fail | pass | pass |
 | host's own modules untouched | fail | pass | pass | pass |
 
-The ambient design fails whenever code imports outside the window in which the context variable is set, and that is common: functions, threads, coroutines. A per-module `__import__` follows the code wherever it runs, because a function's globals carry its module's `__builtins__`. A real `sys.modules` name is what pickle, `typing.get_type_hints` and pydantic need to find a class's module. Only the hybrid has both. Its import statement cost 398 ns on 3.15 against 87 ns for a plain cached import. That cost is paid per executed `import` statement, not per attribute access.
+The ambient design fails when functions, threads, or coroutines import outside the active container's context. A per-module `__import__` follows the code wherever it runs because a function's globals carry its module's `__builtins__`. A real `sys.modules` name lets pickle, `typing.get_type_hints`, and Pydantic find a class's module. The hybrid combines both.
 
 `tests/test_scope_matrix.py` turns every row the hybrid passes into a test against built containers on disk, plus the known gap.
 
@@ -67,7 +69,13 @@ Inside a container, the top-level name of an absolute import resolves in this or
 
 Relative imports resolve against `__package__` and stay inside the container. A bundled package that imports itself by absolute name gets its own copy, not the share scope's.
 
-Removing a remote purges its `__mf__` modules from `sys.modules`. A prefix is never reused in a process, so a hot-swapped `catalog` becomes `__mf__.catalog_1` and old class references keep pointing at the old modules.
+## Remote lifecycle
+
+A forced registration removes the previous remote from the calling instance's list and module cache. If another instance caches the same entry, it keeps the old container and its providers, including private modules and qualified imports. Different entries with the same name have independent provider ownership.
+
+When the last cache holder releases an entry, the runtime removes its unused providers by identity. A loaded provider still used by another instance keeps its container, private imports, and qualified names alive. Without a retained provider, the runtime releases the container and its outgoing cache references. It also purges its qualified module names and removes its traceback source from `linecache` once no scope uses that source. Fresh imports through the released scope raise `ImportError`.
+
+Each scope name ends in a process-wide serial. The serial prevents reuse after release and takes the place of a set of previously issued names.
 
 ## Shared packages
 
@@ -78,9 +86,11 @@ A container consumes the way `consumes.ts` does. It asks the share scope with it
 ## Limitations
 
 - `importlib.import_module("name")` with a bare name bypasses `__import__` and resolves through the real import system, so container code gets the host's module or none. A relative `importlib.import_module(".name", __package__)` works.
+- A native qualified import of a federated module can return it before execution finishes on another thread. The module is published in `sys.modules` before execution so dataclasses and Pydantic can look up the defining module. A cold native import can hold Python's per-module lock before it needs the federation lock. Federated execution can hold the federation lock before code calls `importlib.import_module`. Acquiring the per-module lock from the federation loader can therefore deadlock.
 - `importlib.metadata` is process-global. A bundled library that reads its own version from distribution metadata sees the host environment. tabulate 0.10 does, and reports `unknown`. `federation build` writes `__federation__.py` (container name, version, and each share's version and import mode) for code that needs to know what it bundled.
-- A library with C extensions cannot be bundled. It must be shared as `import = "installed"`, normally as a singleton, because one process can load only one copy of an extension module per name. `federation build` refuses a bundled distribution that contains compiled files.
+- `federation build` rejects bundled distributions with native extensions. Share these packages as `import = "installed"`, normally as singletons.
 - One global lock serializes federation work, including network fetches during a load. A container's module body that starts a thread and waits for it to import federated code deadlocks, because the waiting thread holds the lock.
 - Remote code runs in the host process with full trust, as in JS Module Federation. Nothing sandboxes it.
-- A hot swap replaces a remote for the instance that swapped it. Another container that lists the same remote keeps the container it already loaded. Removal still purges the old container's `__mf__` names, so pickling one of its classes fails afterwards.
+- A retained share has no explicit release API. Its container can live for the rest of the process. After a final release, pickles referring to the old qualified name cannot be loaded.
+- Replacing a nonempty build output requires atomic directory exchange. The builder uses that operation on supported macOS and Linux filesystems.
 - Share layers, tree shaking, snapshots, preload assets and bridge hooks are not ported.

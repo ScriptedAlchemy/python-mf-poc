@@ -19,7 +19,7 @@ This page maps `@module-federation/runtime-core` v2.9.7 and `@module-federation/
 | `registerGlobalPlugins(plugins)` | `register_global_plugins(plugins)` |
 | `satisfy(version, range)` | `satisfy(version, range)` |
 
-`create_instance` and `init` add the `python-manifest-loader` plugin, which loads `type="manifest"` remotes as Python containers. A `ModuleFederation` built directly from `module_federation.runtime.core` does not have it.
+`create_instance` and `init` install the `python-manifest-loader` plugin. It defaults an unspecified remote type to `"manifest"` and loads that type as a Python container. A `ModuleFederation` built directly from `module_federation.runtime.core` leaves an unspecified type to its entry plugins.
 
 ## `ModuleFederation` instance (`runtime/core.py`, from `core.ts`)
 
@@ -56,7 +56,7 @@ This page maps `@module-federation/runtime-core` v2.9.7 and `@module-federation/
 | `LoadShareExtraOptions` | `LoadShareExtraOptions(from_, custom_share_info, resolver, context)` |
 | `Remote.type`: `global`, `esm`, `system`, ... | `"manifest"` (default) or `"module"` |
 
-A `type="module"` remote's `entry` is an object with `init` and `get`, or a `pkg.mod:attr` reference. A Python entry may also define `exposes` (listed in RUNTIME-014) and `dispose()` (called when the remote is removed).
+A `type="module"` remote's `entry` is an object with `init` and `get`, or a `pkg.mod:attr` reference. A Python entry may also define `exposes` for RUNTIME-014 and `dispose()` for final release. A raw entry with its own `ModuleFederation` instance can expose it as `instance` so the runtime can release its providers and cached dependencies.
 
 ## Hooks
 
@@ -68,7 +68,7 @@ Plugins are objects or mappings with a `name` and methods named after hooks. `ap
 | | `init` | `init` | sync |
 | | `beforeInitContainer` | `before_init_container` | waterfall |
 | | `initContainer` | `init_container` | waterfall |
-| `loader_hook` | `fetch` | `fetch(url, init, remote_info)`, return text or `None` | series |
+| `loader_hook` | `fetch` | `fetch(url, init, remote_info, resource_context)`, return text, bytes, or `None` | series |
 | | `loadEntryError` | `load_entry_error` | series |
 | | `afterLoadEntry` | `after_load_entry` | series |
 | | `beforeInitRemote`, `afterInitRemote` | `before_init_remote`, `after_init_remote` | series |
@@ -101,6 +101,8 @@ Hook classes:
 
 A `resolve_share` resolver returns the selected `Shared` record. JS returns `{ shared, useTreesShaking }`.
 
+For HTTP reads, the fetch context identifies `resource_type` as `"manifest"` or `"module"` and includes the resource's URL. A three-argument fetch listener still receives `url`, `init`, and `remote_info`. The execution hooks run for an immediate load. A deferred factory runs under the same federation lock. If an `after_execute_factory` listener raises during the success event, the runtime emits the hook again with that exception.
+
 ## Bundler runtime (`container/`, from `webpack-bundler-runtime`)
 
 | JS | Python |
@@ -115,9 +117,11 @@ A `resolve_share` resolver returns the selected `Shared` record. JS returns `{ s
 
 Webpack infers an omitted `requiredVersion` from the consuming package's dependency metadata. Without an inferred range, it emits a consume without a version check. The Python container reads `requiredVersion` from its federation config. A consume-only share with no range uses `False` in the share resolver and accepts any available version.
 
+A container binds its primary share scope and then initializes additional scopes declared by its providers. When the host supplies an array, the container binds an additional scope only if the host requested it. Additional initialization uses declared-scope dispatch, which can initialize a dependency whose `shareScope` is an array.
+
 ## Error codes
 
-Every runtime failure raises `FederationError`. Coded ones carry `.code` and the upstream message: `[ Federation Runtime ]: <description> #RUNTIME-0xx`, then `args:` JSON, the docs link, and the original error.
+Federation diagnostics raise `FederationError`. Coded diagnostics expose `.code` and start with `[ Federation Runtime ]: <description> #RUNTIME-0xx`. The message includes the upstream docs link and any available arguments or original error. Plugin and factory exceptions can propagate with their original Python type. Imports through a released scope raise `ImportError`.
 
 | Code | Raised when |
 | --- | --- |
@@ -129,7 +133,7 @@ Every runtime failure raises `FederationError`. Coded ones carry `.code` and the
 | RUNTIME-009 | a module-level helper runs before `init` |
 | RUNTIME-010 | `init_options` changes the instance name |
 | RUNTIME-012 | container code imports a consume-only share that nobody provides |
-| RUNTIME-013 | a manifest is not valid JSON or lacks required fields |
+| RUNTIME-013 | a manifest has invalid JSON, missing required fields, or invalid owned-module or expose records |
 | RUNTIME-014 | the remote does not expose the request; `args` lists `availableExposes` |
 | RUNTIME-015 | the container's `init` raised |
 
