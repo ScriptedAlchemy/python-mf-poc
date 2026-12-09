@@ -183,3 +183,29 @@ def test_observability_records_share_resolution_and_remote_recovery(remote_http)
     assert events[-1]["event_name"] == "after_load_remote"
     assert events[-1]["recovered"] is True
     assert events[-1]["error_code"] == "RUNTIME-014"
+
+
+def test_observability_keeps_request_correlation_when_before_request_recovers(remote_http):
+    from module_federation.plugins import observability
+
+    start, _, _, _ = remote_http
+    events = []
+
+    def request(args):
+        if args["id"] == "old/value":
+            raise ValueError("route changed")
+
+    def recover(args):
+        if args["lifecycle"] == "before_request":
+            return {"id": "demo/value", "options": args["options"], "origin": args["origin"]}
+
+    host = _host(
+        start() + "/mf-manifest.json",
+        observability({"on_event": events.append}),
+        {"name": "redirect", "before_request": request, "error_load_remote": recover},
+    )
+    assert host.load_remote("old/value").value == 42
+    assert len({event["trace_id"] for event in events}) == 1
+    assert {event["request_id"] for event in events} == {"old/value"}
+    match = next(event for event in events if event["event_name"] == "after_match_remote")
+    assert match["recovered"] and match["error_type"] == "ValueError"

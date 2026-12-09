@@ -55,7 +55,7 @@ def observability(options: ObservabilityOptions | None = None) -> FederationRunt
     return _Observer(options or {})
 
 
-@dataclass
+@dataclass(eq=False)
 class _Trace:
     request_id: str
     trace_id: str = field(default_factory=lambda: uuid4().hex)
@@ -63,6 +63,7 @@ class _Trace:
     aliases: set[str] = field(default_factory=set)
     stages: dict[str, list[float]] = field(default_factory=dict)
     matching: bool = False
+    request_error: BaseException | None = None
     standalone: bool = False
 
     def finish(self, phase: str) -> float:
@@ -158,14 +159,17 @@ class _Observer(FederationRuntimePlugin):
         if remote is not None:
             trace.aliases.add(compose_remote_request_id(remote.name, args["expose"]))
         self._emit(
-            "after_match_remote", "match_remote", trace, error=args["error"],
+            "after_match_remote", "match_remote", trace, error=args["error"] or trace.request_error,
             remote=remote.name if remote is not None else None, expose=args["expose"],
             duration=(perf_counter() - trace.started) * 1000,
+            recovered=args["error"] is None and trace.request_error is not None,
         )
 
     def error_load_remote(self, args: hooks.ErrorLoadRemotePayload) -> None:
         trace = self._find(args["id"])
-        trace.matching = False
+        trace.matching = args["lifecycle"] == "before_request"
+        if trace.matching:
+            trace.request_error = args["error"]
         self._emit("error_load_remote", "load_remote", trace, error=args["error"], expose=args["expose"])
 
     def after_load_remote(self, args: hooks.AfterLoadRemotePayload) -> None:
