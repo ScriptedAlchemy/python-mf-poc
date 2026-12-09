@@ -1,0 +1,13 @@
+[tool.federation]
+name = "shell"
+version = "1.0.0"
+shareStrategy = "version-first"
+
+[tool.federation.remotes]
+catalog = "http://127.0.0.1:8001/mf-manifest.json"
+checkout = "http://127.0.0.1:8002/mf-manifest.json"
+recommendations = "http://127.0.0.1:8009/mf-manifest.json"
+
+[tool.federation.shared]
+fastapi = { singleton = true }
+pydantic = { singleton = true, requiredVersion = "^2.0.0" }

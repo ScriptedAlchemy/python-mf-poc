@@ -1,0 +1,71 @@
+"""Hand-written containers for runtime tests: what a built remote entry would be."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from typing import Any
+
+from module_federation.runtime.core import ModuleFederation
+
+
+class StaticContainer:
+    """A container whose exposes are plain factories and whose init records its calls."""
+
+    def __init__(self, exposes: dict[str, Callable[[], Any]]) -> None:
+        self._exposes = exposes
+        self.init_calls: list[tuple[Any, Any, Any]] = []
+
+    @property
+    def exposes(self) -> list[str]:
+        return list(self._exposes)
+
+    def init(self, share_scope, init_scope=None, remote_entry_init_options=None):
+        self.init_calls.append((share_scope, init_scope, remote_entry_init_options))
+
+    def get(self, expose: str):
+        return self._exposes.get(expose)
+
+
+class InstanceContainer:
+    """A container backed by its own ModuleFederation instance; ``init`` is initContainerEntry."""
+
+    def __init__(self, instance: ModuleFederation, exposes: dict[str, Callable[[], Any]] | None = None) -> None:
+        self.instance = instance
+        self._exposes = exposes or {}
+
+    def init(self, share_scope, init_scope=None, remote_entry_init_options=None):
+        self.instance.init_options({"name": self.instance.options.name, "remotes": []})
+        host_map = getattr(remote_entry_init_options, "share_scope_map", None) or {}
+        self.instance.init_share_scope_map("default", share_scope, host_map)
+        self.instance.initialize_sharing(
+            "default", init_scope=init_scope, strategy=self.instance.options.share_strategy, from_="build"
+        )
+
+    def get(self, expose: str):
+        return self._exposes.get(expose)
+
+
+class Calls:
+    """A recording callable, the stand-in for ``rs.fn``."""
+
+    def __init__(self, fn: Callable[..., Any] | None = None) -> None:
+        self.fn = fn
+        self.calls: list[tuple[Any, ...]] = []
+
+    def __call__(self, *args: Any) -> Any:
+        self.calls.append(args)
+        return self.fn(*args) if self.fn else None
+
+    @property
+    def count(self) -> int:
+        return len(self.calls)
+
+
+class WarningCount(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())

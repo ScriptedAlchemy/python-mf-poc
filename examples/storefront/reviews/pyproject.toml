@@ -1,0 +1,10 @@
+[tool.federation]
+name = "reviews"
+version = "0.9.0"
+
+[tool.federation.exposes]
+"./routes" = "routes"
+
+[tool.federation.shared]
+fastapi = { singleton = true }
+pydantic = { singleton = true, requiredVersion = "^1.10.0", strictVersion = true }

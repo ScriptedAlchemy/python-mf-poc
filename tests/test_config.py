@@ -1,0 +1,63 @@
+import pytest
+
+from module_federation.config import installed_version, parse_table, semver_from_pep440, share_installed
+
+
+@pytest.mark.parametrize(
+    ("pep440", "semver"),
+    [
+        ("2.7", "2.7.0"),
+        ("3", "3.0.0"),
+        ("1.2.3.4", "1.2.3"),
+        ("01.02.03", "1.2.3"),
+        ("2.0rc1", "2.0.0-rc.1"),
+        ("2.0.0b2", "2.0.0-b.2"),
+        ("1.0a", "1.0.0-a.0"),
+        ("1.0.dev3", "1.0.0-dev.3"),
+        ("1.0.post2", "1.0.0"),
+        ("1.0+local.7", "1.0.0"),
+        ("1!2.0", "2.0.0"),
+    ],
+)
+def test_pep440_versions_become_semver_triples(pep440, semver):
+    assert semver_from_pep440(pep440) == semver
+
+
+def test_installed_version_reads_the_distribution():
+    assert installed_version("pytest") == semver_from_pep440(__import__("pytest").__version__)
+    assert installed_version("no_such_module_here") is None
+
+
+def test_an_installed_share_imports_the_real_package():
+    share = share_installed("pytest", singleton=True)
+    assert share.get()() is __import__("pytest")
+    assert share.share_config == {"singleton": True}
+
+
+def test_a_missing_package_is_consume_only():
+    share = share_installed("no_such_module_here")
+    assert share.get is None
+
+
+def test_wire_keys_keep_mf_camel_case():
+    config = parse_table(
+        {
+            "name": "shop",
+            "shareStrategy": "loaded-first",
+            "shared": {
+                "fastapi": {"singleton": True, "requiredVersion": ">=0.100", "strictVersion": True},
+                "yaml": {"distribution": "PyYAML", "import": False},
+                "tabulate": {"import": "bundled", "version": "0.8.10"},
+            },
+        },
+        root=__import__("pathlib").Path("."),
+    )
+    assert config.share_strategy == "loaded-first"
+    assert config.shared["fastapi"].config == {"singleton": True, "required_version": ">=0.100", "strict_version": True}
+    assert config.shared["yaml"].distribution_name == "PyYAML" and config.shared["yaml"].import_ is False
+    assert config.shared["tabulate"].import_ == "bundled"
+
+
+def test_a_bundled_share_needs_a_version():
+    with pytest.raises(ValueError, match="needs the version"):
+        parse_table({"name": "x", "shared": {"tabulate": {"import": "bundled"}}}, root=__import__("pathlib").Path("."))

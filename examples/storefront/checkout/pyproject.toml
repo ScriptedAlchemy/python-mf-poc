@@ -1,0 +1,16 @@
+[tool.federation]
+name = "checkout"
+version = "1.0.0"
+shareStrategy = "version-first"
+
+[tool.federation.exposes]
+"./routes" = "routes"
+"./models" = "models"
+
+[tool.federation.remotes]
+catalog = "http://127.0.0.1:8001/mf-manifest.json"
+
+[tool.federation.shared]
+fastapi = { import = false, singleton = true }
+pydantic = { import = false, singleton = true, requiredVersion = "^2.0.0" }
+tabulate = { import = "bundled", version = "0.10.0", requiredVersion = "^0.10.0" }

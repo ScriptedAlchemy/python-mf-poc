@@ -1,95 +1,238 @@
-"""Generate mf-manifest.json and host registry from FederationConfig."""
+"""``federation build``: ``[tool.federation]`` in, ``dist/`` with mf-manifest.json and sources out."""
 
 from __future__ import annotations
 
+import fnmatch
+import importlib.metadata
 import json
-import logging
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
-from typing import Any
 
-from .config import FederationConfig, load_config, resolve_module_file
+from . import FederationError, __version__
+from .config import FederationConfig, SharedSpec, installed_version, load_config, semver_from_pep440
+from .container.manifest import Manifest, ManifestRemote, ManifestShared, OwnedModule, is_relative_file
 
-log = logging.getLogger("module_federation.build")
-
-
-def _rel(root: Path, path: Path) -> str:
-    return path.resolve().relative_to(root.resolve()).as_posix()
-
-
-def build_manifest(config: FederationConfig) -> dict[str, Any]:
-    """Remote-side manifest: exposes + shared file URLs (relative paths)."""
-    exposes = {
-        public: _rel(config.root, resolve_module_file(config.root, module))
-        for public, module in config.exposes.items()
-    }
-    shared: dict[str, Any] = {}
-    for name, spec in config.shared.items():
-        mod = spec.module or name
-        shared[name] = {
-            "version": spec.version,
-            "singleton": spec.singleton,
-            "eager": spec.eager,
-            "requiredVersion": spec.required_version,
-            "file": _rel(config.root, resolve_module_file(config.root, mod)),
-        }
-    return {
-        "name": config.name,
-        "version": config.version,
-        "exposes": exposes,
-        "shared": shared,
-    }
+SKIP_DIRS = {"dist", "build", "__pycache__", "node_modules", "tests"}
+BUILD_INFO_MODULE = "__federation__"
+SKIP_FILES = {"setup.py", "conftest.py"}
+NATIVE_SUFFIXES = {".so", ".pyd", ".dylib", ".dll"}
 
 
-def build_registry(config: FederationConfig) -> dict[str, Any]:
-    """Host-side registry: remotes + local shared metadata."""
-    shared = {
-        name: {
-            "version": spec.version,
-            "singleton": spec.singleton,
-            "eager": spec.eager,
-            "requiredVersion": spec.required_version,
-            "module": spec.module or name,
-        }
-        for name, spec in config.shared.items()
-    }
-    return {
-        "name": config.name,
-        "version": config.version,
-        "remotes": dict(config.remotes),
-        "shared": shared,
-    }
+class BuildError(Exception):
+    pass
 
 
-def write_build_artifacts(config: FederationConfig) -> dict[str, Path]:
-    """Write ``.federation/`` artifacts (and root ``mf-manifest.json`` for remotes)."""
-    out_dir = config.federation_dir
-    out_dir.mkdir(parents=True, exist_ok=True)
-    written: dict[str, Path] = {}
+def _is_venv(path: Path) -> bool:
+    return (path / "pyvenv.cfg").is_file()
 
-    if config.exposes:
-        manifest = build_manifest(config)
-        path = out_dir / "mf-manifest.json"
-        path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-        written["manifest"] = path
-        root_copy = config.root / "mf-manifest.json"
-        root_copy.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
-        written["manifest_root"] = root_copy
-        log.info("wrote %s", path)
 
-    if config.remotes or (config.shared and not config.exposes):
-        registry = build_registry(config)
-        path = out_dir / "registry.json"
-        path.write_text(json.dumps(registry, indent=2) + "\n", encoding="utf-8")
-        written["registry"] = path
-        log.info("wrote %s", path)
+def discover_modules(root: Path, exclude: list[str], out: Path | None = None) -> dict[str, OwnedModule]:
+    """Every importable Python module under the project root."""
+    modules: dict[str, OwnedModule] = {}
 
-    if not written:
-        raise ValueError(
-            "nothing to build: set [tool.federation.exposes] (remote) "
-            "and/or [tool.federation.remotes] (host)"
+    def walk(directory: Path, package: tuple[str, ...]) -> None:
+        for path in sorted(directory.iterdir()):
+            rel = path.relative_to(root).as_posix()
+            if path.name.startswith(".") or any(fnmatch.fnmatch(rel, p) for p in exclude):
+                continue
+            if path.is_dir():
+                if path == out or path.name in SKIP_DIRS or not path.name.isidentifier() or path.is_symlink() or _is_venv(path):
+                    continue
+                child = (*package, path.name)
+                dotted = ".".join(child)
+                if (path / "__init__.py").is_file():
+                    modules[dotted] = OwnedModule(dotted, f"{rel}/__init__.py", True)
+                walk(path, child)
+            elif path.suffix == ".py" and path.stem.isidentifier() and path.name != "__init__.py":
+                if not package and path.name in SKIP_FILES:
+                    continue
+                dotted = ".".join((*package, path.stem))
+                modules.setdefault(dotted, OwnedModule(dotted, rel, False))
+
+    walk(root, ())
+    return modules
+
+
+def _canonical(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _find_distribution(name: str, version: str, paths: list[str] | None = None) -> importlib.metadata.Distribution | None:
+    found = importlib.metadata.distributions(path=paths) if paths is not None else importlib.metadata.distributions()
+    for dist in found:
+        if _canonical(dist.metadata["Name"] or "") == _canonical(name) and dist.version == version:
+            return dist
+    return None
+
+
+def vendor(spec: SharedSpec, cache: Path) -> list[tuple[Path, str]]:
+    """The files of a pure-Python distribution at exactly ``spec.version``, as ``(source, relative)`` pairs."""
+    assert spec.version
+    dist = _find_distribution(spec.distribution_name, spec.version)
+    if dist is None:
+        target = cache / f"{_canonical(spec.distribution_name)}-{spec.version}"
+        if not target.is_dir():
+            command = [
+                sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
+                "--no-deps", "--target", str(target), f"{spec.distribution_name}=={spec.version}",
+            ]  # fmt: skip
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            if result.returncode != 0:
+                shutil.rmtree(target, ignore_errors=True)
+                raise BuildError(f"cannot vendor {spec.distribution_name}=={spec.version}: {result.stderr.strip()}")
+        dist = _find_distribution(spec.distribution_name, spec.version, [str(target)])
+        if dist is None:
+            raise BuildError(f"{spec.distribution_name}=={spec.version} installed no distribution metadata")
+    files = []
+    for entry in dist.files or []:
+        parts = entry.parts
+        if parts[0].endswith((".dist-info", ".egg-info")) or parts[0] in ("..", "bin") or "__pycache__" in parts:
+            continue
+        if entry.suffix in NATIVE_SUFFIXES:
+            raise BuildError(
+                f"{spec.distribution_name} contains a compiled extension ({entry}); a C-extension library "
+                'cannot be bundled. Share it as import = "installed" with singleton = true.'
+            )
+        if not is_relative_file(entry.as_posix()):
+            raise BuildError(f"Invalid bundled file {entry!s}")
+        files.append((Path(dist.locate_file(entry)), entry.as_posix()))
+    return files
+
+
+def _vendored_modules(files: list[tuple[Path, str]]) -> dict[str, OwnedModule]:
+    modules: dict[str, OwnedModule] = {}
+    for _, rel in files:
+        if not rel.endswith(".py"):
+            continue
+        dotted = rel.removesuffix(".py").replace("/", ".")
+        if dotted.endswith(".__init__"):
+            dotted = dotted.removesuffix(".__init__")
+            modules[dotted] = OwnedModule(dotted, rel, True)
+        else:
+            modules[dotted] = OwnedModule(dotted, rel, False)
+    return modules
+
+
+def _check_output(dist: Path) -> None:
+    if dist.is_symlink() or (dist.exists() and not dist.is_dir()):
+        raise BuildError(f"{dist} is not a federation build output or an empty directory")
+    if not dist.exists() or not any(dist.iterdir()):
+        return
+    manifest_path = dist / "mf-manifest.json"
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest_path.is_symlink() or not data["metaData"]["pluginVersion"]:
+            raise ValueError("Missing federation builder version")
+        Manifest.parse(data, str(manifest_path))
+    except (OSError, KeyError, TypeError, ValueError, FederationError) as exc:
+        raise BuildError(f"{dist} is not a federation build output or an empty directory") from exc
+
+
+def _publish_output(stage: Path, dist: Path) -> None:
+    if not dist.exists():
+        stage.replace(dist)
+        return
+    previous = stage.with_name("previous")
+    dist.replace(previous)
+    try:
+        stage.replace(dist)
+    except OSError:
+        previous.replace(dist)
+        raise
+
+
+def build(config: FederationConfig, out: Path | None = None, remotes: dict[str, str] | None = None) -> Path:
+    requested = out or config.root / "dist"
+    if requested.is_symlink():
+        raise BuildError(f"{requested} is not a federation build output or an empty directory")
+    dist = requested.resolve()
+    if dist == config.root or dist in config.root.parents:
+        raise BuildError(f"Cannot replace the source project with build output at {dist}")
+    _check_output(dist)
+    dist.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{dist.name}-", dir=dist.parent) as directory:
+        stage = Path(directory) / "output"
+        stage.mkdir()
+        _write_build(config, stage, dist, remotes)
+        _check_output(dist)
+        _publish_output(stage, dist)
+    return dist
+
+
+def _write_build(config: FederationConfig, stage: Path, dist: Path, remotes: dict[str, str] | None) -> None:
+    root = config.root
+    modules = discover_modules(root, config.exclude, dist)
+    for module in modules.values():
+        target = stage / module.file
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(root / module.file, target)
+
+    shared: list[ManifestShared] = []
+    for spec in config.shared.values():
+        if spec.import_ == "bundled":
+            files = vendor(spec, root / ".federation" / "vendor")
+            for source, rel in files:
+                target = stage / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
+            modules.update(_vendored_modules(files))
+            if spec.name not in modules:
+                raise BuildError(f"{spec.distribution_name}=={spec.version} does not provide the module {spec.name!r}")
+            version = semver_from_pep440(spec.version)  # type: ignore[arg-type]
+        else:
+            version = semver_from_pep440(spec.version) if spec.version else installed_version(spec.name, spec.distribution) or "0"
+        shared.append(
+            ManifestShared(
+                name=spec.name,
+                version=version,
+                import_=spec.import_,
+                singleton=bool(spec.config.get("singleton", False)),
+                required_version=spec.config.get("required_version"),
+                strict_version=bool(spec.config.get("strict_version", False)),
+                eager=bool(spec.config.get("eager", False)),
+                share_scope=spec.share_scope or "default",
+                distribution=spec.distribution,
+            )
         )
-    return written
+
+    for name in tuple(modules):
+        parent = name.rpartition(".")[0]
+        while parent:
+            modules.setdefault(parent, OwnedModule(parent, None, True))
+            parent = parent.rpartition(".")[0]
+
+    shared_info = {s.name: {"version": s.version, "import": s.import_} for s in shared}
+    (stage / f"{BUILD_INFO_MODULE}.py").write_text(
+        f'"""Build information written by federation build."""\n\n'
+        f"NAME = {config.name!r}\nVERSION = {config.version!r}\nSHARED = {shared_info!r}\n",
+        encoding="utf-8",
+    )
+    modules[BUILD_INFO_MODULE] = OwnedModule(BUILD_INFO_MODULE, f"{BUILD_INFO_MODULE}.py", False)
+
+    urls = {**config.remotes, **(remotes or {})}
+    manifest = Manifest(
+        id=config.name,
+        name=config.name,
+        version=config.version,
+        share_strategy=config.share_strategy,
+        share_scope=config.share_scope,
+        exposes=dict(config.exposes),
+        shared=shared,
+        remotes=[ManifestRemote(name=name, entry=url) for name, url in urls.items()],
+        modules=modules,
+    )
+    try:
+        manifest.validate()
+    except ValueError as exc:
+        raise BuildError(str(exc)) from exc
+    data = manifest.to_json()
+    data["metaData"]["pluginVersion"] = __version__
+    (stage / "mf-manifest.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
-def build_project(path: str | Path | None = None) -> dict[str, Path]:
-    return write_build_artifacts(load_config(path))
+def build_project(project: str | Path, out: str | Path | None = None, remotes: dict[str, str] | None = None) -> Path:
+    return build(load_config(project), Path(out) if out else None, remotes)

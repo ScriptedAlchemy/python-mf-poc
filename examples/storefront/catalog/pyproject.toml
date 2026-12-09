@@ -1,0 +1,14 @@
+[tool.federation]
+name = "catalog"
+version = "1.0.0"
+shareStrategy = "version-first"
+
+[tool.federation.exposes]
+"./routes" = "routes"
+"./pricing" = "services.pricing"
+"./models" = "models"
+
+[tool.federation.shared]
+fastapi = { import = false, singleton = true }
+pydantic = { import = false, singleton = true, requiredVersion = "^2.0.0" }
+tabulate = { import = "bundled", version = "0.8.10", requiredVersion = "^0.8.0" }

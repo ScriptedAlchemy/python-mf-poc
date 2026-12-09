@@ -1,4 +1,0 @@
-INFO module_federation.build: wrote /workspace/examples/remote/.federation/mf-manifest.json
-INFO module_federation.remote_server: serving remote from /workspace/examples/remote at http://127.0.0.1:8765/
-serving /workspace/examples/remote at http://127.0.0.1:8765/
-manifest: http://127.0.0.1:8765/mf-manifest.json
