@@ -95,15 +95,42 @@ def test_private_modules_stay_private(storefront):
     assert [n for n in ("models", "settings", "services", "routes") if n in sys.modules] == []
 
 
-def test_hot_swap_to_catalog_v2_changes_responses(storefront):
-    _, client, stack = storefront
+def test_catalog_and_checkout_roll_out_independently(storefront):
+    app, client, _ = storefront
+    prefix = app.state.federation.load_remote("catalog/models").__package__
+    def old_catalog_names():
+        return [name for name in list(sys.modules) if name == prefix or name.startswith(prefix + ".")]
+
+    assert old_catalog_names()
     assert client.get("/catalog/about").json()["version"] == "1.0.0"
     assert client.get("/catalog/products/mug").status_code == 200
-    swapped = client.post("/admin/remotes", json={"name": "catalog", "entry": stack.urls["catalog_v2"]})
+    swapped = client.post("/admin/remotes", json={"release": "catalog-v2"})
     assert swapped.status_code == 200
+    assert swapped.json() == {"swapped": "catalog", "release": "catalog-v2"}
     about = client.get("/catalog/about").json()
     assert about["version"] == "2.0.0" and about["sale_percent"] == 20
     assert "| Federated Mug |     960 |" in client.get("/catalog/price-list").text
+    order = client.post("/checkout/orders", json=ORDER).json()
+    assert order["subtotal_cents"] == 3 * 1200 + 1200 * 1_234_500
+    assert order["priced_by_catalog"] == ["1.0.0"]
+    assert old_catalog_names()
+
+    swapped = client.post("/admin/remotes", json={"release": "checkout-v2"})
+    assert swapped.status_code == 200
+    assert swapped.json() == {"swapped": "checkout", "release": "checkout-v2"}
+    order = client.post("/checkout/orders", json=ORDER).json()
+    assert order["subtotal_cents"] == 3 * 960 + 1200 * 987_600
+    assert order["priced_by_catalog"] == ["2.0.0"]
+    assert not old_catalog_names()
+
+
+def test_admin_swap_accepts_only_configured_release_names(storefront):
+    _, client, _ = storefront
+    assert client.post("/admin/remotes", json={"release": "unknown"}).status_code == 404
+    assert client.post("/admin/remotes", json={
+        "release": "catalog-v2", "entry": "http://caller.invalid/mf-manifest.json",
+    }).status_code == 422
+    assert client.get("/catalog/about").json()["version"] == "1.0.0"
 
 
 def test_a_down_remote_degrades_through_error_load_remote(storefront):
@@ -115,7 +142,7 @@ def test_a_down_remote_degrades_through_error_load_remote(storefront):
         "remote": "recommendations/routes",
         "reason": "[ Federation Runtime ]: Failed to get manifest. #RUNTIME-003",
     }
-    assert stack.down_url in app.state.plugin.fetched
+    assert (stack.down_url, "manifest") in app.state.plugin.fetched
     assert client.get("/").json()["degraded"] == {"recommendations/routes": response.json()["reason"]}
 
 

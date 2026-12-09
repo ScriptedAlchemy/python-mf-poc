@@ -212,3 +212,27 @@ def test_namespace_package_build_and_expose(tmp_path):
     entry = build_project(tmp_path) / "mf-manifest.json"
     host = create_instance({"name": "host", "remotes": [Remote("inventory", str(entry))]})
     assert host.load_remote("inventory/api").VALUE == 7
+
+
+def test_fetch_hook_distinguishes_manifest_and_module_resources(tmp_path):
+    dist = build_project(write_project(tmp_path))
+    cdn = "https://unused.invalid/inventory/"
+    fetched = []
+
+    def fetch(url, init, info, context):
+        fetched.append((url, info.name, context["resource_type"]))
+        assert context["url"] == url and context["id"] == "inventory/api"
+        assert init["method"] == "GET"
+        return (dist / url.removeprefix(cdn)).read_bytes()
+
+    host = create_instance({
+        "name": "host",
+        "remotes": [Remote("inventory", cdn + "mf-manifest.json")],
+        "plugins": [{"name": "fetch-context", "fetch": fetch}],
+    })
+    assert host.load_remote("inventory/api").report()["level"] == "widget:north"
+    assert fetched[:2] == [
+        (cdn + "mf-manifest.json", "inventory", "manifest"),
+        (cdn + "api.py", "inventory", "module"),
+    ]
+    assert all(resource_type == "module" for _, _, resource_type in fetched[1:])
