@@ -2,7 +2,8 @@
 
 The functions here mirror ``@module-federation/runtime``: ``init`` or
 ``create_instance`` make an instance, and the module-level helpers act on the
-instance ``init`` returned.
+instance ``init`` returned. Instances made here load ``type="manifest"``
+remotes (mf-manifest.json) as Python containers.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from .container import Container, load_container, manifest_plugin
 from .runtime.core import ModuleFederation
 from .runtime.errors import RUNTIME_009, FederationError, coded_error
 from .runtime.global_state import FEDERATION, register_global_plugins, set_global_federation_instance
@@ -34,6 +36,7 @@ def create_instance(options: UserOptionsInput) -> ModuleFederation:
     options = as_user_options(options)
     if options.id is None:
         options.id = f"{options.name}@{options.version or int(time.time() * 1000)}"
+    options.plugins = [manifest_plugin(), *(options.plugins or [])]
     instance = ModuleFederation(options)
     set_global_federation_instance(instance)
     return instance
@@ -107,6 +110,7 @@ def register_shared(shared: dict[str, Any]) -> None:
 
 
 __all__ = [
+    "Container",
     "FederationError",
     "LoadShareExtraOptions",
     "ModuleFederation",
@@ -120,8 +124,10 @@ __all__ = [
     "create_instance",
     "get_instance",
     "init",
+    "load_container",
     "load_remote",
     "load_share",
+    "manifest_plugin",
     "preload_remote",
     "register_global_plugins",
     "register_plugins",

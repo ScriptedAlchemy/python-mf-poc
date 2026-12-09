@@ -1,0 +1,255 @@
+"""The module-isolation matrix from the design bakeoff, as tests.
+
+Three containers A, B, C are written to disk as built containers with clashing
+private modules (theme, helpers, pkg, ...) and a shared ``mathutil``. A and B
+bundle mathutil 1.0.0 as a singleton; C bundles 2.0.0 and is not a singleton.
+The host provides its own mathutil 1.1.0 and has its own modules with the same
+names as the containers' private ones.
+"""
+
+import asyncio
+import json
+import pickle
+import sys
+import threading
+import types
+
+import pytest
+
+from module_federation import Remote, Shared, create_instance
+from module_federation.container import Manifest, ManifestShared, OwnedModule
+
+try:
+    compile("lazy import json", "<probe>", "exec")
+    HAS_LAZY = True
+except SyntaxError:
+    HAS_LAZY = False
+
+
+def container_files(x: str, math_version: str) -> dict[str, str]:
+    widget = [
+        "import importlib, threading, json",
+        "import theme",
+        "import mathutil",
+        "from helpers import fmt",
+        "import pkg",
+        "from pkg import sub as sub2",
+        *(["lazy import lazy810"] if HAS_LAZY else []),
+        "def lazy810_name():",
+        "    return lazy810.NAME",
+        "def dyn_bare():",
+        "    return importlib.import_module('dyntheme').NAME",
+        "def dyn_rel():",
+        "    return importlib.import_module('.dyntheme2', __package__).NAME",
+        "class Thing:",
+        "    def __init__(self):",
+        "        self.v = 1",
+        "def top():",
+        "    return theme.NAME",
+        "def lazy():",
+        "    import lazytheme",
+        "    return lazytheme.NAME",
+        "def in_thread():",
+        "    out = []",
+        "    def run():",
+        "        import threadtheme",
+        "        out.append(threadtheme.NAME)",
+        "    t = threading.Thread(target=run)",
+        "    t.start(); t.join()",
+        "    return out[0]",
+        "async def in_coro():",
+        "    import corotheme",
+        "    return corotheme.NAME",
+        "def boom():",
+        "    raise RuntimeError('boom')",
+        "",
+    ]
+    return {
+        "theme.py": f"NAME = '{x}-theme'\n",
+        "lazytheme.py": f"NAME = '{x}-lazy'\n",
+        "dyntheme.py": f"NAME = '{x}-dyn'\n",
+        "dyntheme2.py": f"NAME = '{x}-dyn2'\n",
+        "lazy810.py": f"NAME = '{x}-lazy810'\n",
+        "threadtheme.py": f"NAME = '{x}-thread'\n",
+        "corotheme.py": f"NAME = '{x}-coro'\n",
+        "helpers.py": f"def fmt(s):\n    return '{x}:' + s\n",
+        "pkg/__init__.py": "from . import sub\nfrom .sub import VALUE\n",
+        "pkg/sub.py": f"import theme\nVALUE = '{x}-sub:' + theme.NAME\n",
+        "slow.py": "import time\ntime.sleep(0.05)\nimport theme\ntime.sleep(0.05)\nNAME = theme.NAME\n",
+        "mathutil.py": f"VERSION = '{math_version}'\nPROVIDER = '{x}'\n",
+        "widget.py": "\n".join(widget),
+    }
+
+
+HOST_MODULES = {
+    "theme": "NAME = 'HOST-theme'\n",
+    "lazytheme": "NAME = 'HOST-lazy'\n",
+    "dyntheme": "NAME = 'HOST-dyn'\n",
+    "dyntheme2": "NAME = 'HOST-dyn2'\n",
+    "threadtheme": "NAME = 'HOST-thread'\n",
+    "corotheme": "NAME = 'HOST-coro'\n",
+    "helpers": "def fmt(s):\n    return 'HOST:' + s\n",
+    "mathutil": "VERSION = '1.1.0'\nPROVIDER = 'HOST'\n",
+}
+
+# container -> (bundled mathutil version, requiredVersion, singleton)
+REMOTES = {"A": ("1.0.0", "^1.0.0", True), "B": ("1.0.0", "^1.0.0", True), "C": ("2.0.0", "^2.0.0", False)}
+
+
+def write_container(root, name, version, required, singleton):
+    files = container_files(name, version)
+    for rel, src in files.items():
+        path = root / name / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(src)
+    modules = {}
+    for rel in files:
+        dotted = rel.removesuffix(".py").replace("/", ".")
+        is_pkg = dotted.endswith(".__init__")
+        dotted = dotted.removesuffix(".__init__")
+        modules[dotted] = OwnedModule(dotted, rel, is_pkg)
+    manifest = Manifest(
+        id=name,
+        name=name,
+        version="1.0.0",
+        share_strategy="version-first",
+        share_scope="default",
+        exposes={"./widget": "widget", "./slow": "slow"},
+        shared=[ManifestShared("mathutil", version, "bundled", singleton=singleton, required_version=required)],
+        remotes=[],
+        modules=modules,
+    )
+    path = root / name / "mf-manifest.json"
+    path.write_text(json.dumps(manifest.to_json()))
+    return str(path)
+
+
+@pytest.fixture
+def world(tmp_path):
+    for name, src in HOST_MODULES.items():
+        mod = types.ModuleType(name)
+        mod.__file__ = f"<host>/{name}.py"
+        exec(compile(src, mod.__file__, "exec"), mod.__dict__)
+        sys.modules[name] = mod
+    host_math = sys.modules["mathutil"]
+    host = create_instance(
+        {
+            "name": "host",
+            "remotes": [Remote(name=n, entry=write_container(tmp_path, n, *spec)) for n, spec in REMOTES.items()],
+            "shared": {"mathutil": Shared(version="1.1.0", lib=lambda: host_math)},
+        }
+    )
+    widgets = {n: host.load_remote(f"{n}/widget") for n in "AB"}
+    yield host, widgets, host_math
+    for name in HOST_MODULES:
+        sys.modules.pop(name, None)
+    for module in list(host.module_cache.values()):
+        if module.remote_entry_exports is not None:
+            module.remote_entry_exports.dispose()
+
+
+def both(widgets, fn, want):
+    return [fn(widgets[n]) for n in "AB"] == [want.format(x=n) for n in "AB"]
+
+
+def test_load_widget_in_a_and_b(world):
+    _, widgets, _ = world
+    assert widgets["A"] is not widgets["B"]
+    assert widgets["A"].__name__.startswith("__mf__.A")
+    assert widgets["A"].__name__.endswith(".widget")
+    assert sys.modules[widgets["A"].__name__] is widgets["A"]
+
+
+def test_private_module_at_import_time(world):
+    assert both(world[1], lambda m: m.top(), "{x}-theme")
+
+
+def test_from_import_of_private_module(world):
+    assert both(world[1], lambda m: m.fmt("x"), "{x}:x")
+
+
+def test_private_package_and_relative_import(world):
+    assert both(world[1], lambda m: m.pkg.sub.VALUE, "{x}-sub:{x}-theme")
+    assert both(world[1], lambda m: m.sub2.VALUE, "{x}-sub:{x}-theme")
+
+
+def test_lazy_import_in_function_called_later(world):
+    assert both(world[1], lambda m: m.lazy(), "{x}-lazy")
+
+
+def test_import_in_thread_started_by_remote(world):
+    assert both(world[1], lambda m: m.in_thread(), "{x}-thread")
+
+
+def test_import_inside_coroutine(world):
+    assert both(world[1], lambda m: asyncio.run(m.in_coro()), "{x}-coro")
+
+
+def test_import_module_relative_to_package(world):
+    assert both(world[1], lambda m: m.dyn_rel(), "{x}-dyn2")
+
+
+@pytest.mark.skipif(not HAS_LAZY, reason="PEP 810 lazy import needs Python 3.15+")
+def test_pep_810_lazy_import(world):
+    assert both(world[1], lambda m: m.lazy810_name(), "{x}-lazy810")
+
+
+def test_shared_singleton_is_one_object(world):
+    _, widgets, host_math = world
+    assert widgets["A"].mathutil is widgets["B"].mathutil is host_math
+
+
+def test_two_versions_side_by_side_non_singleton(world):
+    host, widgets, _ = world
+    c = host.load_remote("C/widget")
+    assert c.mathutil.VERSION == "2.0.0" and c.mathutil.PROVIDER == "C"
+    assert widgets["A"].mathutil.VERSION == "1.1.0"
+
+
+def test_two_containers_loading_concurrently(world):
+    host = world[0]
+    results = {}
+    threads = [threading.Thread(target=lambda n=n: results.__setitem__(n, host.load_remote(f"{n}/slow").NAME)) for n in "AB"]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert results == {"A": "A-theme", "B": "B-theme"}
+
+
+def test_pickle_a_class_defined_in_a_remote(world):
+    widget = world[1]["A"]
+    thing = pickle.loads(pickle.dumps(widget.Thing()))
+    assert type(thing) is widget.Thing
+
+
+def test_host_modules_are_untouched(world):
+    import theme
+
+    assert theme.NAME == "HOST-theme"
+    assert sys.modules["helpers"].fmt("x") == "HOST:x"
+    leaked = [n for n in ("widget", "pkg", "slow") if n in sys.modules]
+    assert leaked == []
+    assert not any(getattr(sys.modules.get(n), "__file__", "<host>").find("/A/") >= 0 for n in HOST_MODULES)
+
+
+def test_traceback_names_the_remote_file(world):
+    with pytest.raises(RuntimeError) as info:
+        world[1]["A"].boom()
+    filename = info.value.__traceback__.tb_next.tb_frame.f_code.co_filename
+    assert filename.endswith("/A/widget.py")
+    assert "raise RuntimeError('boom')" in "".join(info.traceback[-1].statement.lines)
+
+
+def test_removing_a_remote_purges_its_modules(world):
+    host, widgets, _ = world
+    prefix = widgets["A"].__name__.rpartition(".")[0]
+    assert widgets["A"].__name__ in sys.modules
+    host.register_remotes([Remote(name="A", entry="unused")], force=True)
+    assert not any(n == prefix or n.startswith(prefix + ".") for n in sys.modules)
+    assert widgets["B"].__name__ in sys.modules
+
+
+def test_known_gap_bare_import_module_uses_the_real_import_system(world):
+    # importlib.import_module("name") bypasses __import__, so it finds the host's module.
+    assert both(world[1], lambda m: m.dyn_bare(), "HOST-dyn")

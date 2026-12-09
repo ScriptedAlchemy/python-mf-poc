@@ -1,0 +1,257 @@
+"""A container's import scope: the Python counterpart of ``__webpack_require__``.
+
+Every module a container executes gets this scope's ``__import__`` through its
+``__builtins__``, so ``import x`` inside remote code resolves per container,
+including imports in functions, threads and coroutines that run later. Each
+module is also a real module named ``__mf__.<container>.<module>`` in
+``sys.modules``, found by a ``sys.meta_path`` finder, so pickle, typing
+introspection and ``importlib.import_module`` of those names work. Host entries
+in ``sys.modules`` are never replaced.
+
+Resolution of the top-level name of an absolute import:
+
+1. a remote name or alias on the container's instance: ``load_remote``
+2. a package in the container's shared config: consume-shared
+3. a module the container owns (manifest ``python.modules``)
+4. otherwise the real import system
+
+Relative imports resolve against ``__package__`` and stay inside the container.
+"""
+
+from __future__ import annotations
+
+import builtins
+import importlib
+import importlib.abc
+import importlib.util
+import linecache
+import re
+import sys
+from collections.abc import Callable
+from importlib.machinery import ModuleSpec
+from types import ModuleType
+from typing import Any
+
+from ..runtime.core import ModuleFederation
+from ..runtime.global_state import federation_lock
+from .manifest import OwnedModule
+
+ROOT = "__mf__"
+
+_scopes: dict[str, ContainerScope] = {}
+_issued: set[str] = set()
+
+
+class _Require(importlib.abc.Loader):
+    def __init__(self, scope: ContainerScope, local: str) -> None:
+        self.scope, self.local = scope, local
+
+    def create_module(self, spec: ModuleSpec) -> ModuleType:
+        return self.scope.require(self.local)
+
+    def exec_module(self, module: ModuleType) -> None:
+        return None
+
+
+class _Finder(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> ModuleSpec | None:
+        if not fullname.startswith(ROOT + "."):
+            return None
+        parts = fullname.split(".")
+        scope = _scopes.get(".".join(parts[:2]))
+        local = ".".join(parts[2:])
+        if scope is None or local not in scope.owned:
+            return None
+        spec = ModuleSpec(fullname, _Require(scope, local), is_package=scope.owned[local].package)
+        return spec
+
+
+_FINDER = _Finder()
+
+
+def _install_root() -> None:
+    if ROOT not in sys.modules:
+        root = ModuleType(ROOT)
+        root.__path__ = []
+        root.__package__ = ROOT
+        sys.modules[ROOT] = root
+    if _FINDER not in sys.meta_path:
+        sys.meta_path.insert(0, _FINDER)
+
+
+def _allocate_prefix(name: str) -> str:
+    ident = re.sub(r"\W", "_", name) or "container"
+    if ident[0].isdigit():
+        ident = f"_{ident}"
+    candidate, n = ident, 0
+    while candidate in _issued:
+        n += 1
+        candidate = f"{ident}_{n}"
+    _issued.add(candidate)
+    return f"{ROOT}.{candidate}"
+
+
+class RemoteNamespace(ModuleType):
+    """``import catalog`` inside a container: attributes load ``catalog/<attr>``."""
+
+    def __init__(self, instance: ModuleFederation, request: str, fullname: str) -> None:
+        super().__init__(fullname)
+        self.__dict__["_mf_instance"] = instance
+        self.__dict__["_mf_request"] = request
+
+    def __getattr__(self, attr: str) -> Any:
+        if attr.startswith("__"):
+            raise AttributeError(attr)
+        value = self._mf_instance.load_remote(f"{self._mf_request}/{attr}")
+        self.__dict__[attr] = value
+        return value
+
+
+class ContainerScope:
+    def __init__(
+        self,
+        name: str,
+        owned: dict[str, OwnedModule],
+        read: Callable[[str], tuple[str, str]],
+        instance: ModuleFederation,
+        shared_names: set[str],
+        consume: Callable[[str], ModuleType],
+    ) -> None:
+        _install_root()
+        self.prefix = _allocate_prefix(name)
+        self.owned = owned
+        self.instance = instance
+        self.shared_names = shared_names
+        self._read = read
+        self._consume = consume
+        self.modules: dict[str, ModuleType] = {}
+        self._ready: set[str] = set()
+        self._remote_namespaces: dict[str, RemoteNamespace] = {}
+        self.builtins = dict(vars(builtins))
+        self.builtins["__import__"] = self._import
+        self.root = ModuleType(self.prefix)
+        self.root.__path__ = []
+        self.root.__package__ = self.prefix
+        sys.modules[self.prefix] = self.root
+        _scopes[self.prefix] = self
+
+    def require(self, local: str) -> ModuleType:
+        """Executes an owned module once (the ``__webpack_require__(id)`` of this container)."""
+        if local in self._ready:
+            return self.modules[local]
+        with federation_lock:
+            module = self.modules.get(local)
+            if module is not None:
+                return module
+            record = self.owned.get(local)
+            fullname = f"{self.prefix}.{local}"
+            if record is None:
+                raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
+            parent_local, _, leaf = local.rpartition(".")
+            parent = self.require(parent_local) if parent_local else self.root
+            if local in self.modules:
+                return self.modules[local]
+            source, origin = self._read(record.file)
+            spec = ModuleSpec(fullname, _Require(self, local), origin=origin, is_package=record.package)
+            spec.has_location = True
+            module = ModuleType(fullname)
+            module.__spec__ = spec
+            module.__loader__ = spec.loader
+            module.__file__ = origin
+            module.__package__ = fullname if record.package else fullname.rpartition(".")[0]
+            if record.package:
+                module.__path__ = []
+                spec.submodule_search_locations = []
+            module.__builtins__ = self.builtins
+            linecache.cache[origin] = (len(source), None, source.splitlines(True), origin)
+            self.modules[local] = module
+            sys.modules[fullname] = module
+            try:
+                exec(compile(source, origin, "exec", dont_inherit=True), module.__dict__)  # noqa: S102 - remote code runs with full trust, as in JS MF
+            except BaseException:
+                del self.modules[local]
+                sys.modules.pop(fullname, None)
+                raise
+            setattr(parent, leaf, module)
+            self._ready.add(local)
+            return module
+
+    def owns(self, local: str) -> bool:
+        return local in self.owned
+
+    def dispose(self) -> None:
+        """Purges this container's ``__mf__`` modules; the prefix is never reused."""
+        with federation_lock:
+            _scopes.pop(self.prefix, None)
+            for name in [n for n in sys.modules if n == self.prefix or n.startswith(self.prefix + ".")]:
+                del sys.modules[name]
+
+    # __import__ for modules executed in this scope
+
+    def _import(self, name: str, globals: Any = None, locals: Any = None, fromlist: Any = (), level: int = 0) -> Any:
+        globals = globals or {}
+        if level > 0:
+            package = globals.get("__package__") or ""
+            absolute = importlib.util.resolve_name("." * level + name, package)
+            if absolute == self.prefix:
+                return self._from_local("", fromlist)
+            if absolute.startswith(self.prefix + "."):
+                local = absolute[len(self.prefix) + 1 :]
+                return self._from_local(local, fromlist) if fromlist else self.require(local)
+            return builtins.__import__(name, globals, locals, fromlist, level)
+
+        top, _, rest = name.partition(".")
+        if self._is_remote(top):
+            return self._import_remote(top, rest, fromlist)
+        if top in self.shared_names and not self._inside_provider(globals, top):
+            return self._import_shared(top, rest, fromlist)
+        if top in self.owned:
+            self.require(name)
+            return self._from_local(name, fromlist) if fromlist else self.require(top)
+        return builtins.__import__(name, globals, locals, fromlist, level)
+
+    def _inside_provider(self, globals: Any, top: str) -> bool:
+        """A bundled package importing itself by absolute name stays on its own copy."""
+        importer = globals.get("__name__", "")
+        if not importer.startswith(self.prefix + "."):
+            return False
+        return importer[len(self.prefix) + 1 :].partition(".")[0] == top and top in self.owned
+
+    def _from_local(self, local: str, fromlist: Any) -> ModuleType:
+        module = self.root if local == "" else self.require(local)
+        names = list(fromlist or ())
+        if "*" in names:
+            names = [n for n in getattr(module, "__all__", ()) if isinstance(n, str)]
+        for attr in names:
+            sub = f"{local}.{attr}" if local else attr
+            if not hasattr(module, attr) and sub in self.owned:
+                self.require(sub)
+        return module
+
+    def _is_remote(self, top: str) -> bool:
+        return any(top in (r.name, r.alias) for r in self.instance.options.remotes)
+
+    def _import_remote(self, top: str, rest: str, fromlist: Any) -> Any:
+        namespace = self._remote_namespaces.get(top)
+        if namespace is None:
+            namespace = RemoteNamespace(self.instance, top, f"{self.prefix}.__remotes__.{top}")
+            self._remote_namespaces[top] = namespace
+        if not rest:
+            return namespace
+        module = self.instance.load_remote(f"{top}/{rest.replace('.', '/')}")
+        if "." not in rest:
+            namespace.__dict__[rest] = module
+        return module if fromlist else namespace
+
+    def _import_shared(self, top: str, rest: str, fromlist: Any) -> Any:
+        top_module = self._consume(top)
+        module = importlib.import_module(f"{top_module.__name__}.{rest}") if rest else top_module
+        if not fromlist:
+            return top_module
+        for attr in fromlist:
+            if attr != "*" and not hasattr(module, attr):
+                try:
+                    importlib.import_module(f"{module.__name__}.{attr}")
+                except ModuleNotFoundError:
+                    pass
+        return module
