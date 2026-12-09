@@ -41,6 +41,7 @@ from typing import Any
 
 from ..runtime.core import ModuleFederation
 from ..runtime.global_state import federation_lock
+from ..runtime.payloads import ImportKind, ResolveImportPayload
 from .manifest import OwnedModule
 
 ROOT = "__mf__"
@@ -50,7 +51,7 @@ _prefix_serial = count(1)
 
 
 class _Loader(importlib.abc.Loader):
-    """Fetches an owned module's source and runs it with the container's ``__import__``."""
+    """Reads an owned module's source and runs it with the container's ``__import__``."""
 
     def __init__(self, scope: ContainerScope, record: OwnedModule) -> None:
         self.scope, self.record = scope, record
@@ -180,8 +181,10 @@ class ContainerScope:
         self._source_lines: dict[str, tuple[int, None, list[str], str]] = {}
         self._remote_namespaces: dict[str, RemoteNamespace] = {}
         self.builtins = dict(vars(builtins))
-        self.builtins["__import__"] = self._import
+        self._import = self._import_default
         self.importlib = ContainerImportlib(self)
+        self._resolve_import = instance.loader_hook.lifecycle.resolve_import
+        self._resolve_import.bind(self._set_import_hook)
         self.root = ModuleType(self.prefix)
         self.root.__path__ = []
         self.root.__package__ = self.prefix
@@ -235,7 +238,28 @@ class ContainerScope:
         if self._released:
             raise ImportError(f"Federation import scope {self.prefix!r} has been released")
 
-    def _import(self, name: str, globals: Any = None, locals: Any = None, fromlist: Any = (), level: int = 0) -> Any:
+    def _set_import_hook(self, active: bool) -> None:
+        self._import = self._import_with_plugins if active else self._import_default
+        self.builtins["__import__"] = self._import
+        self.importlib.__dict__["__import__"] = self._import
+
+    def _import_with_plugins(self, name: str, globals: Any = None, locals: Any = None, fromlist: Any = (), level: int = 0) -> Any:
+        if level == 0:
+            self._check_live()
+            globals = globals or {}
+            top = name.partition(".")[0]
+            kind: ImportKind = "external"
+            if self._is_remote(top):
+                kind = "remote"
+            elif top in self.shared_names and not self._inside_provider(globals, top):
+                kind = "shared"
+            elif top in self.owned:
+                kind = "owned"
+            payload = ResolveImportPayload(name=name, importer=globals.get("__name__", ""), kind=kind, origin=self.instance)
+            name = self._resolve_import.emit(payload)["name"]
+        return self._import_default(name, globals, locals, fromlist, level)
+
+    def _import_default(self, name: str, globals: Any = None, locals: Any = None, fromlist: Any = (), level: int = 0) -> Any:
         self._check_live()
         globals = globals or {}
         if level > 0:

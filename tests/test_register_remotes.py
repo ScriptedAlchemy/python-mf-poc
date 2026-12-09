@@ -1,15 +1,14 @@
 """Port of runtime-core __tests__/register-remotes.spec.ts, plus removeRemote's share-scope cleanup."""
 
 import importlib
-import json
 import pickle
 import sys
 
 import pytest
 
-from module_federation import LoadShareExtraOptions, ModuleFederation, Remote, Shared, create_instance
-from module_federation.container.manifest import Manifest, ManifestRemote, ManifestShared, OwnedModule
-from support import InstanceContainer, StaticContainer
+from module_federation import LoadShareExtraOptions, ModuleFederation, Remote, ShareArgs, create_instance
+from module_federation.container.manifest import ManifestRemote, ManifestShared
+from support import InstanceContainer, StaticContainer, write_import_fixture
 
 ENTRY1 = StaticContainer({"./say": lambda: (lambda: "hello app1 entry1")})
 ENTRY2 = StaticContainer({"./say": lambda: (lambda: "hello app1 entry2")})
@@ -64,8 +63,8 @@ def test_force_removes_the_old_remotes_unused_shares_and_keeps_used_ones():
         {
             "name": "app1",
             "shared": {
-                "used": Shared(version="9.0.0", get=lambda: lambda: "used@9"),
-                "unused": Shared(version="9.0.0", get=lambda: lambda: "unused@9"),
+                "used": ShareArgs(version="9.0.0", get=lambda: lambda: "used@9"),
+                "unused": ShareArgs(version="9.0.0", get=lambda: lambda: "unused@9"),
             },
         }
     )
@@ -103,7 +102,7 @@ def _raw_container(remote, name):
 def test_an_empty_host_scope_is_shared_by_reference_not_replaced(strategy):
     # Held-out oracle s265: an existing but empty host scope must not be swapped for a new dict.
     zhost = ModuleFederation({"name": "zhost", "share_strategy": strategy})
-    r1 = ModuleFederation({"name": "r1", "shared": {"lib": Shared(version="2.0.0", get=lambda: lambda: "r1/lib@2.0.0")}})
+    r1 = ModuleFederation({"name": "r1", "shared": {"lib": ShareArgs(version="2.0.0", get=lambda: lambda: "r1/lib@2.0.0")}})
     r2 = ModuleFederation({"name": "r2"})
     for name, inst in (("r1", r1), ("r2", r2)):
         url = f"http://oracle/{name}/remoteEntry.js"
@@ -120,30 +119,17 @@ def test_an_empty_host_scope_is_shared_by_reference_not_replaced(strategy):
     assert "2.0.0" in scope["lib"]
 
 
-def manifest_remote(root, marker, *, shared=False, remotes=(), name="app"):
-    root.mkdir()
-    (root / "widget.py").write_text(
-        "class Model: pass\n"
-        "def later():\n"
-        "    import private_dependency\n"
-        "    return private_dependency.VALUE\n"
-    )
-    (root / "private_dependency.py").write_text(f"VALUE = {marker!r}\n")
-    (root / "bundle.py").write_text((root / "widget.py").read_text())
-    manifest = Manifest(
-        id=f"{name}@1.0.0",
+def manifest_remote(root, marker, *, shared=False, remotes=(), name="app", widget=None):
+    default = "class Model: pass\ndef later():\n    import private_dependency\n    return private_dependency.VALUE\n"
+    entry = write_import_fixture(
+        root,
+        {"widget.py": widget or default, "private_dependency.py": f"VALUE = {marker!r}\n", "bundle.py": default},
+        {"./widget": "widget"},
         name=name,
-        version="1.0.0",
-        share_strategy="version-first",
-        share_scope="default",
-        exposes={"./widget": "widget"},
+        remotes=remotes,
         shared=[ManifestShared("bundle", "1.0.0", "bundled")] if shared else [],
-        remotes=list(remotes),
-        modules={name: OwnedModule(name, f"{name}.py", False) for name in ("widget", "private_dependency", "bundle")},
     )
-    path = root / "mf-manifest.json"
-    path.write_text(json.dumps(manifest.to_json()))
-    return Remote(name, str(path))
+    return Remote(name, str(entry))
 
 
 def replace(host, entry, name="app"):
@@ -182,9 +168,8 @@ def test_force_with_the_same_entry_reloads_while_a_peer_holds_the_old_build(tmp_
     first, peer = (create_instance({"name": name, "remotes": [remote]}) for name in ("first", "peer"))
     widget = first.load_remote("app/widget")
     assert peer.load_remote("app/widget") is widget
-    assert widget.later() == "old"
 
-    (tmp_path / "app" / "private_dependency.py").write_text("VALUE = 'new'\n")
+    manifest_remote(tmp_path / "app", "new")
     first.register_remotes([Remote("app", remote.entry)], force=True)
 
     rebuilt = first.load_remote("app/widget")
@@ -199,8 +184,9 @@ def test_force_with_the_same_entry_reloads_while_a_peer_holds_the_old_build(tmp_
 def test_nested_remote_cache_releases_its_dependencies(tmp_path):
     catalog = manifest_remote(tmp_path / "catalog", "catalog")
     checkout_root = tmp_path / "checkout"
-    checkout = manifest_remote(checkout_root, "checkout", remotes=[ManifestRemote("app", catalog.entry)], name="checkout")
-    (checkout_root / "widget.py").write_text("from app import widget\n")
+    checkout = manifest_remote(
+        checkout_root, "checkout", remotes=[ManifestRemote("app", catalog.entry)], name="checkout", widget="from app import widget\n"
+    )
 
     shell = create_instance({"name": "shell", "remotes": [catalog, checkout]})
     pricing = shell.load_remote("app/widget")

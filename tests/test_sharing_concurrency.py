@@ -8,12 +8,13 @@ acquisition; the observable contract is the same: one getter call, one factory
 
 import threading
 import time
+from dataclasses import replace
 
 import pytest
 
-from module_federation import LoadShareExtraOptions, ModuleFederation, Shared
+from module_federation import LoadShareExtraOptions, ModuleFederation, ShareArgs
 from module_federation.runtime.types import ShareConfig
-from support import Calls, StaticContainer
+from support import Calls, StaticContainer, in_threads
 
 POLICIES = [(s, singleton) for s in ("version-first", "loaded-first") for singleton in (True, False)]
 
@@ -23,7 +24,7 @@ def host(strategy, singleton, get, name="sharing-concurrency-host"):
         {
             "name": name,
             "share_strategy": strategy,
-            "shared": {"pkg": Shared(version="1.0.0", get=get, share_config={"singleton": singleton, "required_version": False})},
+            "shared": {"pkg": ShareArgs(version="1.0.0", get=get, share_config={"singleton": singleton, "required_version": False})},
         }
     )
 
@@ -121,7 +122,7 @@ def test_the_selected_v1_survives_another_host_consuming_v2(strategy, singleton)
     federation = host(strategy, singleton, get_v1)
     first = federation.load_share("pkg")
     peer = ModuleFederation(
-        {"name": "sharing-concurrency-peer", "share_strategy": strategy, "shared": {"pkg": Shared(version="2.0.0", get=get_v2, share_config={"required_version": False})}}
+        {"name": "sharing-concurrency-peer", "share_strategy": strategy, "shared": {"pkg": ShareArgs(version="2.0.0", get=get_v2, share_config={"required_version": False})}}
     )
     peer.init_share_scope_map("default", federation.share_scope_map["default"])
     peer.initialize_sharing("default")
@@ -190,5 +191,42 @@ def test_concurrent_module_init_runs_container_init_once():
 
 
 def test_share_config_dataclass_is_accepted():
-    federation = ModuleFederation({"name": "h", "shared": {"pkg": Shared(version="1.0.0", get=lambda: lambda: 1, share_config=ShareConfig(singleton=True))}})
+    federation = ModuleFederation({"name": "h", "shared": {"pkg": ShareArgs(version="1.0.0", get=lambda: lambda: 1, share_config=ShareConfig(singleton=True))}})
     assert federation.options.shared["pkg"][0].share_config.required_version == "^1.0.0"
+
+
+@pytest.mark.parametrize(("left", "right"), [
+    ("init_options", "init_options"),
+    ("init_options", "register_shared"),
+    ("register_shared", "register_shared"),
+])
+@pytest.mark.parametrize("replace_options", [False, True])
+def test_overlapping_option_updates_keep_both_shared_packages(left, right, replace_options):
+    from module_federation.runtime.global_state import federation_lock
+
+    overlap = threading.Barrier(2)
+
+    def after_register_share(args):
+        assert not federation_lock._is_owned()
+        overlap.wait(5)
+
+    def before_init(args):
+        if replace_options:
+            return {**args, "options": replace(args["options"], shared=dict(args["options"].shared))}
+        return None
+
+    instance = ModuleFederation({
+        "name": "host",
+        "plugins": [{"name": "overlap", "before_init": before_init, "after_register_share": after_register_share}],
+    })
+
+    def update(method, package):
+        shared = {package: ShareArgs(version="1.0.0", lib=lambda: package)}
+        if method == "init_options":
+            instance.init_options({"name": "host", "shared": shared})
+        else:
+            instance.register_shared(shared)
+
+    assert in_threads(lambda: update(left, "alpha"), lambda: update(right, "beta")) == [("ok", None), ("ok", None)]
+    assert set(instance.options.shared) == {"alpha", "beta"}
+    assert set(instance.share_scope_map["default"]) == {"alpha", "beta"}

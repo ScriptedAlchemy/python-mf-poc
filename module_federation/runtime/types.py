@@ -9,7 +9,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields
-from typing import Any, Literal, Protocol, Union
+from typing import Any, Literal, Protocol, TypedDict, Union
 
 from .errors import LOG_CATEGORY, FederationError
 
@@ -135,29 +135,65 @@ class ShareConfig:
     strict_version: bool = False
 
 
-@dataclass(eq=False)
-class Shared:
-    """One provider record in a share scope (JS ``Shared``), and the user input for one.
+@dataclass(eq=False, kw_only=True)
+class _ShareState:
+    from_: str = ""
+    use_in: list[str] = field(default_factory=list)
+    deps: list[str] = field(default_factory=list)
+    lib: Factory | None = None
+    loaded: bool | None = None
+    loading: Loading | None = None
 
-    As input (JS ``ShareArgs``) ``share_config`` may be a partial mapping, ``scope``
-    a string, and ``get``/``lib`` absent; ``format_share`` fills the rest.
-    ``get_target_shared_options`` can produce a partial record exactly as the
-    JS object merge can, so the formatted fields stay optional.
-    """
+
+@dataclass(eq=False, kw_only=True)
+class ShareArgs(_ShareState):
+    """A share declaration supplied by the caller."""
 
     version: str | None = None
     get: SharedGetter | None = None
     share_config: ShareConfig | Mapping[str, Any] | None = None
     scope: str | list[str] | None = None
-    from_: str = ""
-    use_in: list[str] = field(default_factory=list)
-    deps: list[str] = field(default_factory=list)
     strategy: ShareStrategy | None = None
-    lib: Factory | None = None
-    loaded: bool | None = None
-    loading: Loading | None = None
+
+
+@dataclass(eq=False, kw_only=True)
+class Shared(_ShareState):
+    """A formatted provider in instance options or a share scope."""
+
+    version: str
+    get: SharedGetter | None
+    share_config: ShareConfig
+    scope: list[str]
+    strategy: ShareStrategy
     _provider: object | None = field(default=None, repr=False)
     _consumers: dict[object, str] = field(default_factory=dict, repr=False)
+
+
+@dataclass(eq=False, kw_only=True)
+class ShareRequest(_ShareState):
+    """A load-time merge can have no local declaration to supply provider fields."""
+
+    version: str | None = None
+    get: SharedGetter | None = None
+    share_config: ShareConfig | None = None
+    scope: str | list[str] | None = None
+    strategy: ShareStrategy | None = None
+    _provider: object | None = field(default=None, repr=False)
+    _consumers: dict[object, str] = field(default_factory=dict, repr=False)
+
+
+class ShareOverride(TypedDict, total=False):
+    version: str
+    get: SharedGetter
+    share_config: ShareConfig | Mapping[str, Any]
+    scope: str | list[str]
+    strategy: ShareStrategy | None
+    from_: str
+    use_in: list[str]
+    deps: list[str]
+    lib: Factory
+    loaded: bool
+    loading: Loading
 
 
 ShareScope = dict[str, dict[str, Shared]]
@@ -237,7 +273,7 @@ class UserOptions:
     id: str | None = None
     version: str | None = None
     remotes: list[Remote] | None = None
-    shared: Mapping[str, Shared | list[Shared]] | None = None
+    shared: Mapping[str, ShareArgs | list[ShareArgs]] | None = None
     plugins: list[Any] | None = None
     share_strategy: ShareStrategy | None = None
 
@@ -245,7 +281,7 @@ class UserOptions:
 @dataclass(eq=False)
 class LoadShareExtraOptions:
     from_: CallFrom | None = None
-    custom_share_info: Mapping[str, Any] | None = None
+    custom_share_info: ShareOverride | None = None
     resolver: Callable[[list[Shared] | None], Shared | None] | None = None
     context: dict[str, Any] | None = None
 
@@ -285,7 +321,7 @@ def as_user_options(value: UserOptionsInput) -> UserOptions:
         opts.remotes = [_build(Remote, r) for r in opts.remotes]
     if opts.shared is not None:
         opts.shared = {
-            k: [_build(Shared, a) for a in v] if isinstance(v, list) else _build(Shared, v)
+            k: [_build(ShareArgs, a) for a in v] if isinstance(v, list) else _build(ShareArgs, v)
             for k, v in opts.shared.items()
         }
     return opts

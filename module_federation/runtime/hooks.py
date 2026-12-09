@@ -114,6 +114,31 @@ class SyncWaterfallHook(SyncHook):
         return data
 
 
+class ResolveImportHook(SyncWaterfallHook):
+    def __init__(self) -> None:
+        super().__init__("resolve_import")
+        self._on_change: Callable[[bool], None] | None = None
+
+    def bind(self, on_change: Callable[[bool], None]) -> None:
+        self._on_change = on_change
+        on_change(bool(self.listeners))
+
+    def on(self, fn: Callable[..., Any]) -> None:
+        super().on(fn)
+        if self._on_change is not None:
+            self._on_change(bool(self.listeners))
+
+    def remove(self, fn: Callable[..., Any]) -> None:
+        super().remove(fn)
+        if self._on_change is not None:
+            self._on_change(bool(self.listeners))
+
+    def remove_all(self) -> None:
+        super().remove_all()
+        if self._on_change is not None:
+            self._on_change(False)
+
+
 def plugin_member(plugin: Any, key: str) -> Any:
     if isinstance(plugin, Mapping):
         return plugin.get(key)

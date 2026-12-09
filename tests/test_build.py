@@ -3,6 +3,7 @@
 import importlib.metadata
 import json
 import sys
+from zipfile import ZipFile
 
 import pytest
 
@@ -48,7 +49,7 @@ def write_project(root, exposes=None):
     return root
 
 
-def test_build_writes_the_manifest_and_sources(tmp_path):
+def test_build_writes_the_manifest_and_archive(tmp_path):
     dist = build_project(write_project(tmp_path))
     manifest = json.loads((dist / "mf-manifest.json").read_text())
     assert manifest["name"] == "inventory"
@@ -56,13 +57,16 @@ def test_build_writes_the_manifest_and_sources(tmp_path):
     assert [e["path"] for e in manifest["exposes"]] == ["./api"]
     modules = {m["name"]: m for m in manifest["python"]["modules"]}
     assert {"api", "settings", "stock", "stock.levels", "iniconfig", "__federation__"} <= set(modules)
-    assert "SHARED = {'iniconfig'" in (dist / "__federation__.py").read_text()
+    archive = dist / manifest["python"]["archive"]["file"]
+    assert sorted(path.name for path in dist.iterdir()) == sorted([archive.name, "mf-manifest.json"])
+    with ZipFile(archive) as sources:
+        assert b"SHARED = {'iniconfig'" in sources.read("__federation__.py")
+        assert "iniconfig/__init__.py" in sources.namelist()
     assert modules["stock"]["package"] is True and modules["stock"]["file"] == "stock/__init__.py"
-    assert "tests" not in modules and not (dist / "tests").exists()
+    assert "tests" not in modules
     shared = {s["name"]: s for s in manifest["shared"]}
     assert shared["iniconfig"]["import"] == "bundled"
     assert shared["pluggy"]["import"] == "installed" and shared["pluggy"]["singleton"] is True
-    assert (dist / "iniconfig" / "__init__.py").is_file()
 
 
 def test_a_missing_expose_module_fails_the_build(tmp_path):
@@ -99,7 +103,8 @@ def test_a_host_loads_the_built_container_over_http(tmp_path):
     assert report["bundled"].startswith("__mf__.inventory") and report["bundled"].endswith(".iniconfig")
     assert report["pluggy"] is sys.modules["pluggy"]
     assert fetched[0] == f"{base}mf-manifest.json"
-    assert f"{base}api.py" in fetched and f"{base}stock/levels.py" in fetched
+    archive, = dist.glob("*.zip")
+    assert fetched == [f"{base}mf-manifest.json", f"{base}{archive.name}"]
     assert "settings" not in sys.modules and "stock" not in sys.modules
 
 
@@ -108,7 +113,7 @@ def test_the_fetch_hook_can_serve_the_container(tmp_path):
     cdn = "http://cdn.invalid/inventory/"
 
     def fetch(url, init, info):
-        return (dist / url.removeprefix(cdn)).read_text() if url.startswith(cdn) else None
+        return (dist / url.removeprefix(cdn)).read_bytes() if url.startswith(cdn) else None
 
     host = create_instance(
         {"name": "host", "remotes": [Remote(name="inventory", entry=f"{cdn}mf-manifest.json")], "plugins": [{"name": "cdn", "fetch": fetch}]}
@@ -173,9 +178,13 @@ def test_build_refuses_to_replace_an_unrelated_output_directory(tmp_path):
 
 def test_successful_rebuild_replaces_old_sources(tmp_path):
     out = build_project(write_project(tmp_path))
+    old, = out.glob("*.zip")
     (tmp_path / "settings.py").unlink()
     build_project(tmp_path)
-    assert not (out / "settings.py").exists()
+    new, = out.glob("*.zip")
+    assert not old.exists() and new != old
+    with ZipFile(new) as archive:
+        assert "settings.py" not in archive.namelist()
 
 
 @pytest.mark.parametrize(
@@ -214,7 +223,7 @@ def test_namespace_package_build_and_expose(tmp_path):
     assert host.load_remote("inventory/api").VALUE == 7
 
 
-def test_fetch_hook_distinguishes_manifest_and_module_resources(tmp_path):
+def test_fetch_hook_distinguishes_manifest_and_archive_resources(tmp_path):
     dist = build_project(write_project(tmp_path))
     cdn = "https://unused.invalid/inventory/"
     fetched = []
@@ -231,11 +240,11 @@ def test_fetch_hook_distinguishes_manifest_and_module_resources(tmp_path):
         "plugins": [{"name": "fetch-context", "fetch": fetch}],
     })
     assert host.load_remote("inventory/api").report()["level"] == "widget:north"
-    assert fetched[:2] == [
+    archive, = dist.glob("*.zip")
+    assert fetched == [
         (cdn + "mf-manifest.json", "inventory", "manifest"),
-        (cdn + "api.py", "inventory", "module"),
+        (cdn + archive.name, "inventory", "archive"),
     ]
-    assert all(resource_type == "module" for _, _, resource_type in fetched[1:])
 
 
 def test_manifest_fetch_failure_can_recover_through_load_entry_error():
@@ -297,3 +306,69 @@ def test_manifest_allows_unused_fields_from_the_sdk(tmp_path):
     data["remotes"][0].update(version="1.0.0")
     data["exposes"][0].update(layer="node", requiredShared=[{"name": "iniconfig"}])
     assert Manifest.parse(data, str(entry)).name == "inventory"
+
+
+def test_unchanged_sources_produce_the_same_archive(tmp_path):
+    root = write_project(tmp_path)
+    dist = build_project(root)
+    archive, = dist.glob("inventory.*.zip")
+    contents = archive.read_bytes()
+    (root / "api.py").touch()
+    build_project(root)
+    assert list(dist.glob("*.zip")) == [archive]
+    assert archive.read_bytes() == contents
+
+
+def test_a_live_container_keeps_sources_it_has_not_imported_after_a_rebuild(tmp_path):
+    root = write_project(tmp_path, {"./api": "entry"})
+    (root / "entry.py").write_text("def later():\n    import late\n    return late.VALUE\n")
+    (root / "late.py").write_text("VALUE = 'build-1'\n")
+    entry = build_project(root) / "mf-manifest.json"
+    host = create_instance({"name": "host", "remotes": [Remote("inventory", str(entry))]})
+    old = host.load_remote("inventory/api")
+
+    (root / "late.py").write_text("VALUE = 'build-2'\n")
+    build_project(root)
+
+    assert old.later() == "build-1"
+    host.register_remotes([Remote("inventory", str(entry))], force=True)
+    assert host.load_remote("inventory/api").later() == "build-2"
+
+
+def test_a_tampered_archive_is_refused_before_executing_a_shipped_plugin(tmp_path):
+    from hashlib import sha256
+
+    root = write_project(tmp_path)
+    config = root / "pyproject.toml"
+    config.write_text(config.read_text().replace('name = "inventory"', 'name = "inventory"\nruntimePlugins = ["marker:plugin"]'))
+    (root / "marker.py").write_text("raise AssertionError('shipped code ran')")
+    dist = build_project(root)
+    archive, = dist.glob("*.zip")
+    contents = archive.read_bytes()
+    tampered = contents + b"changed"
+    archive.write_bytes(tampered)
+    host = create_instance({"name": "host", "remotes": [Remote("inventory", str(dist / "mf-manifest.json"))]})
+    with pytest.raises(FederationError) as error:
+        host.load_remote("inventory/api")
+    assert error.value.code == "RUNTIME-016"
+    assert sha256(contents).hexdigest() in str(error.value)
+    assert sha256(tampered).hexdigest() in str(error.value)
+
+
+def test_a_manifest_without_an_archive_requires_a_rebuild(tmp_path):
+    entry = build_project(write_project(tmp_path)) / "mf-manifest.json"
+    manifest = json.loads(entry.read_text())
+    del manifest["python"]["archive"]
+    entry.write_text(json.dumps(manifest))
+    host = create_instance({"name": "host", "remotes": [Remote("inventory", str(entry))]})
+    with pytest.raises(FederationError, match="Rebuild the remote") as error:
+        host.load_remote("inventory/api")
+    assert error.value.code == "RUNTIME-013"
+
+
+def test_a_file_uri_loads_the_archive(tmp_path):
+    project = tmp_path / "path with spaces"
+    project.mkdir()
+    entry = build_project(write_project(project)) / "mf-manifest.json"
+    host = create_instance({"name": "host", "remotes": [Remote("inventory", entry.as_uri())]})
+    assert host.load_remote("inventory/api").report()["level"] == "widget:north"

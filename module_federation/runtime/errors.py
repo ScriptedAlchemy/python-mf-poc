@@ -19,6 +19,7 @@ RUNTIME_012 = "RUNTIME-012"
 RUNTIME_013 = "RUNTIME-013"
 RUNTIME_014 = "RUNTIME-014"
 RUNTIME_015 = "RUNTIME-015"
+RUNTIME_016 = "RUNTIME-016"
 
 RUNTIME_DESC = {
     RUNTIME_001: "Failed to get remoteEntry exports.",
@@ -38,6 +39,7 @@ RUNTIME_DESC = {
     RUNTIME_013: "The manifest is not a valid Module Federation manifest.",
     RUNTIME_014: "The remote does not expose the requested module.",
     RUNTIME_015: "Remote container initialization failed.",
+    RUNTIME_016: "Source archive integrity check failed.",
 }
 
 logger = logging.getLogger("module_federation")

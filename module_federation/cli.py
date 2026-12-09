@@ -1,4 +1,4 @@
-"""``federation build`` and ``federation serve``."""
+"""Build, serve, and generate type stubs for Python containers."""
 
 from __future__ import annotations
 
@@ -6,8 +6,11 @@ import argparse
 import sys
 from pathlib import Path
 
+from . import FederationError
 from .build import BuildError, build_project
+from .config import load_config
 from .server import serve
+from .stubs import generate_types
 
 
 def _remotes(pairs: list[str]) -> dict[str, str]:
@@ -23,10 +26,15 @@ def _remotes(pairs: list[str]) -> dict[str, str]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="federation", description="Module Federation for Python")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name, text in (("build", "write dist/ with mf-manifest.json"), ("serve", "build, then serve dist/ over HTTP")):
+    for name, text in (
+        ("build", "write the manifest and source archive to dist/"),
+        ("serve", "build, then serve dist/ over HTTP"),
+        ("types", "generate remote type stubs in .federation/types"),
+    ):
         cmd = sub.add_parser(name, help=text)
         cmd.add_argument("--project", "-p", default=".", help="directory with a pyproject.toml [tool.federation]")
-        cmd.add_argument("--out", "-o", default=None, help="output directory (default: <project>/dist)")
+        if name != "types":
+            cmd.add_argument("--out", "-o", default=None, help="output directory (default: <project>/dist)")
         cmd.add_argument("--remote", action="append", default=[], metavar="NAME=URL", help="override a remote's entry")
         if name == "serve":
             cmd.add_argument("--host", default="127.0.0.1")
@@ -34,8 +42,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        dist = build_project(Path(args.project), args.out, _remotes(args.remote))
-    except (BuildError, ValueError, FileNotFoundError) as exc:
+        project = Path(args.project)
+        overrides = _remotes(args.remote)
+        if args.command == "types":
+            output = generate_types(load_config(project), overrides)
+            print(f"wrote {output}")
+            return 0
+        dist = build_project(project, args.out, overrides)
+    except (BuildError, FederationError, ValueError, OSError, SyntaxError) as exc:
         print(f"federation: {exc}", file=sys.stderr)
         return 1
     print(f"built {dist / 'mf-manifest.json'}", flush=True)

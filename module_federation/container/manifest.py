@@ -1,13 +1,8 @@
-"""mf-manifest.json for a Python container.
-
-Follows ``@module-federation/sdk`` ``Manifest`` (``id``, ``name``, ``metaData``,
-``shared[]``, ``remotes[]``, ``exposes[]``) where fields map, and adds one
-Python table, ``python.modules``: every module the container owns, so its import
-scope knows ownership without probing the server.
-"""
+"""SDK manifest fields and the Python archive and module tables."""
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal
@@ -48,7 +43,10 @@ def _validate_fields(data: dict[str, Any]) -> None:
     if "remoteEntry" in meta:
         reject_unknown_fields(meta["remoteEntry"], {"name", "path", "type"}, "manifest.metaData.remoteEntry")
     python = data["python"]
-    reject_unknown_fields(python, {"modules", "runtimePlugins"}, "manifest.python")
+    if "archive" not in python:
+        raise ValueError("Missing Python source archive. Rebuild the remote with federation build.")
+    reject_unknown_fields(python, {"archive", "modules", "runtimePlugins"}, "manifest.python")
+    reject_unknown_fields(python["archive"], {"file", "sha256", "size"}, "manifest.python.archive")
     for index, module in enumerate(python["modules"]):
         reject_unknown_fields(module, {"name", "file", "package"}, f"manifest.python.modules[{index}]")
     for section, keys in _ROWS.items():
@@ -73,6 +71,25 @@ def initialize_container_options(container: Container, options: UserOptions) -> 
 def is_relative_file(file: str) -> bool:
     path = PurePosixPath(file)
     return bool(path.parts) and not path.is_absolute() and ".." not in path.parts and not any(c in file for c in ":\\\0")
+
+
+@dataclass(frozen=True)
+class SourceArchive:
+    file: str
+    sha256: str
+    size: int
+
+    def validate(self) -> None:
+        if not re.fullmatch(r"[0-9a-f]{64}", self.sha256):
+            raise ValueError("Invalid source archive SHA-256")
+        if (
+            not self.file.endswith(f".{self.sha256[:16]}.zip")
+            or not is_relative_file(self.file)
+            or any(c in self.file for c in '/<>"|?*')
+        ):
+            raise ValueError(f"Invalid source archive file {self.file!r}")
+        if type(self.size) is not int or self.size <= 0:
+            raise ValueError("Invalid source archive size")
 
 
 @dataclass(frozen=True)
@@ -123,10 +140,12 @@ class Manifest:
     exposes: dict[str, str]
     shared: list[ManifestShared]
     remotes: list[ManifestRemote]
+    archive: SourceArchive
     modules: dict[str, OwnedModule] = field(default_factory=dict)
     runtime_plugins: list[PluginReference] = field(default_factory=list)
 
     def validate(self) -> None:
+        self.archive.validate()
         for plugin in self.runtime_plugins:
             if plugin.module not in self.modules:
                 raise ValueError(f"runtimePlugins reference {plugin.reference!r} is not an owned module")
@@ -187,6 +206,7 @@ class Manifest:
                     )
                     for r in data["remotes"]
                 ],
+                archive=SourceArchive(**data["python"]["archive"]),
                 modules=modules,
                 runtime_plugins=parse_runtime_plugins(data["python"].get("runtimePlugins", []), "manifest.python.runtimePlugins"),
             )
@@ -247,6 +267,7 @@ class Manifest:
                 for path, module in self.exposes.items()
             ],
             "python": {
+                "archive": {"file": self.archive.file, "sha256": self.archive.sha256, "size": self.archive.size},
                 **({"runtimePlugins": [spec.to_wire() for spec in self.runtime_plugins]} if self.runtime_plugins else {}),
                 "modules": [
                     {"name": m.name, "file": m.file, "package": m.package}

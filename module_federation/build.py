@@ -1,4 +1,4 @@
-"""``federation build``: ``[tool.federation]`` in, ``dist/`` with mf-manifest.json and sources out."""
+"""``federation build``: ``[tool.federation]`` in, ``dist/`` with mf-manifest.json and a source archive out."""
 
 from __future__ import annotations
 
@@ -10,11 +10,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
+from urllib.parse import quote
+from zipfile import ZIP_STORED, ZipFile, ZipInfo
 
 from . import FederationError, __version__
 from .config import FederationConfig, SharedSpec, installed_version, load_config, semver_from_pep440
-from .container.manifest import Manifest, ManifestRemote, ManifestShared, OwnedModule, is_relative_file
+from .container.manifest import Manifest, ManifestRemote, ManifestShared, OwnedModule, SourceArchive, is_relative_file
 
 SKIP_DIRS = {"dist", "build", "__pycache__", "node_modules", "tests"}
 BUILD_INFO_MODULE = "__federation__"
@@ -166,19 +170,15 @@ def build(config: FederationConfig, out: Path | None = None, remotes: dict[str, 
 def _write_build(config: FederationConfig, stage: Path, dist: Path, remotes: dict[str, str] | None) -> None:
     root = config.root
     modules = discover_modules(root, config.exclude, dist)
-    for module in modules.values():
-        target = stage / module.file
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(root / module.file, target)
+    sources: dict[str, Path | bytes] = {
+        module.file: root / module.file for module in modules.values() if module.file is not None
+    }
 
     shared: list[ManifestShared] = []
     for spec in config.shared.values():
         if spec.import_ == "bundled":
             files = vendor(spec, root / ".federation" / "vendor")
-            for source, rel in files:
-                target = stage / rel
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source, target)
+            sources.update((rel, source) for source, rel in files)
             modules.update(_vendored_modules(files))
             if spec.name not in modules:
                 raise BuildError(f"{spec.distribution_name}=={spec.version} does not provide the module {spec.name!r}")
@@ -206,13 +206,13 @@ def _write_build(config: FederationConfig, stage: Path, dist: Path, remotes: dic
             parent = parent.rpartition(".")[0]
 
     shared_info = {s.name: {"version": s.version, "import": s.import_} for s in shared}
-    (stage / f"{BUILD_INFO_MODULE}.py").write_text(
+    build_info = (
         f'"""Build information written by federation build."""\n\n'
-        f"NAME = {config.name!r}\nVERSION = {config.version!r}\nSHARED = {shared_info!r}\n",
-        encoding="utf-8",
-    )
+        f"NAME = {config.name!r}\nVERSION = {config.version!r}\nSHARED = {shared_info!r}\n"
+    ).encode("utf-8")
     modules[BUILD_INFO_MODULE] = OwnedModule(BUILD_INFO_MODULE, f"{BUILD_INFO_MODULE}.py", False)
 
+    sources[f"{BUILD_INFO_MODULE}.py"] = build_info
     manifest = Manifest(
         id=config.name,
         name=config.name,
@@ -225,6 +225,7 @@ def _write_build(config: FederationConfig, stage: Path, dist: Path, remotes: dic
             ManifestRemote(name=r.name, entry=r.entry, alias=r.alias, share_scope=r.share_scope)
             for r in config.configured_remotes(remotes)
         ],
+        archive=_write_archive(stage, config.name, sources),
         modules=modules,
         runtime_plugins=config.runtime_plugins,
     )
@@ -235,6 +236,24 @@ def _write_build(config: FederationConfig, stage: Path, dist: Path, remotes: dic
     data = manifest.to_json()
     data["metaData"]["pluginVersion"] = __version__
     (stage / "mf-manifest.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def _write_archive(directory: Path, name: str, files: dict[str, Path | bytes]) -> SourceArchive:
+    buffer = BytesIO()
+    with ZipFile(buffer, "w") as archive:
+        for path, source in sorted(files.items()):
+            info = ZipInfo(path, date_time=(1980, 1, 1, 0, 0, 0))
+            info.create_system = 3
+            info.external_attr = 0o100644 << 16
+            archive.writestr(info, source.read_bytes() if isinstance(source, Path) else source, compress_type=ZIP_STORED)
+    data = buffer.getbuffer()
+    digest = sha256(data).hexdigest()
+    stem = quote(name, safe="@")
+    if re.fullmatch(r"CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]", stem.split(".", 1)[0].upper()):
+        stem = "_" + stem
+    file = f"{stem}.{digest[:16]}.zip"
+    (directory / file).write_bytes(data)
+    return SourceArchive(file, digest, len(data))
 
 
 def build_project(project: str | Path, out: str | Path | None = None, remotes: dict[str, str] | None = None) -> Path:

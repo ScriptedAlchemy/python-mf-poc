@@ -10,7 +10,7 @@ import sys
 import threading
 import types
 
-from module_federation import LoadShareExtraOptions, ModuleFederation, Remote, Shared, create_instance
+from module_federation import LoadShareExtraOptions, ModuleFederation, Remote, ShareArgs, create_instance
 from module_federation.container import ManifestShared
 from module_federation.runtime.global_state import federation_lock
 from module_federation.server import serve_in_thread
@@ -49,7 +49,7 @@ def test_no_callout_runs_while_the_federation_lock_is_held():
         {
             "name": "remote",
             "plugins": [held.plugin("remote-recorder")],
-            "shared": {"lib": Shared(version="2.0.0", get=lambda: held.note("getter", lambda: held.note("factory", 7)))},
+            "shared": {"lib": ShareArgs(version="2.0.0", get=lambda: held.note("getter", lambda: held.note("factory", 7)))},
         }
     )
 
@@ -85,7 +85,7 @@ def test_no_callout_runs_while_the_federation_lock_is_held():
     assert host.load_remote("missing/thing") == "fallback"
     assert host.load_share("lib", ANY_VERSION)() == 7
     assert host.load_share("absent", ANY_VERSION) is False
-    host.register_shared({"late": Shared(version="1.0.0", lib=lambda: 1)})
+    host.register_shared({"late": ShareArgs(version="1.0.0", lib=lambda: 1)})
     remote.remote_handler.remove_remote(Remote("nothing"))
     host.register_remotes([Remote("remote", StaticContainer({}), type="module")], force=True)
 
@@ -94,7 +94,7 @@ def test_no_callout_runs_while_the_federation_lock_is_held():
     assert [label for label, was_held in held.seen.items() if was_held] == []
 
 
-def test_fetches_container_modules_and_shared_packages_run_outside_the_federation_lock(tmp_path, monkeypatch):
+def test_fetches_and_container_modules_and_shared_packages_run_outside_the_federation_lock(tmp_path, monkeypatch):
     held = Held()
     probe = types.ModuleType("mf_lock_probe")
     probe.note = held.note
@@ -134,7 +134,7 @@ def test_fetches_container_modules_and_shared_packages_run_outside_the_federatio
         sys.modules.pop("mf_lock_installed", None)
 
     assert held.seen == dict.fromkeys(
-        ["fetch manifest", "fetch module", "module", "bundled package", "installed package", "lazy module"], False
+        ["fetch manifest", "fetch archive", "module", "bundled package", "installed package", "lazy module"], False
     )
 
 
@@ -146,8 +146,8 @@ def test_a_slow_getter_does_not_block_an_unrelated_share():
         assert release.wait(10)
         return lambda: "slow"
 
-    one = ModuleFederation({"name": "one", "shared": {"slow": Shared(version="1.0.0", get=slow)}})
-    two = ModuleFederation({"name": "two", "shared": {"quick": Shared(version="1.0.0", get=lambda: lambda: "quick")}})
+    one = ModuleFederation({"name": "one", "shared": {"slow": ShareArgs(version="1.0.0", get=slow)}})
+    two = ModuleFederation({"name": "two", "shared": {"quick": ShareArgs(version="1.0.0", get=lambda: lambda: "quick")}})
 
     def unrelated():
         assert started.wait(5)
@@ -204,10 +204,10 @@ def test_a_singleton_another_thread_is_acquiring_wins_over_a_higher_version_regi
         return low
 
     host = ModuleFederation(
-        {"name": "host", "shared": {"lib": Shared(version="1.0.0", get=slow, share_config={"singleton": True})}}
+        {"name": "host", "shared": {"lib": ShareArgs(version="1.0.0", get=slow, share_config={"singleton": True})}}
     )
     late = ModuleFederation(
-        {"name": "late", "shared": {"lib": Shared(version="2.0.0", get=lambda: high, share_config={"singleton": True})}}
+        {"name": "late", "shared": {"lib": ShareArgs(version="2.0.0", get=lambda: high, share_config={"singleton": True})}}
     )
 
     def second_consumer():
@@ -231,8 +231,8 @@ def test_a_version_another_thread_is_acquiring_is_not_replaced_by_a_later_regist
         assert release.wait(10)
         return first_factory
 
-    a = ModuleFederation({"name": "a", "shared": {"lib": Shared(version="1.0.0", get=slow)}})
-    z = ModuleFederation({"name": "z", "shared": {"lib": Shared(version="1.0.0", get=lambda: lambda: "from z")}})
+    a = ModuleFederation({"name": "a", "shared": {"lib": ShareArgs(version="1.0.0", get=slow)}})
+    z = ModuleFederation({"name": "z", "shared": {"lib": ShareArgs(version="1.0.0", get=lambda: lambda: "from z")}})
 
     def same_version_from_a_later_name():
         assert started.wait(5)
@@ -270,7 +270,7 @@ def test_a_record_replaced_between_its_selection_and_its_claim_is_not_acquired_t
 
     def host(name, plugins=()):
         return ModuleFederation(
-            {"name": name, "plugins": list(plugins), "shared": {"lib": Shared(version="1.0.0", get=getter(name))}}
+            {"name": name, "plugins": list(plugins), "shared": {"lib": ShareArgs(version="1.0.0", get=getter(name))}}
         )
 
     a = host("a", [{"name": "pause", "resolve_share": pause_after_selecting}])

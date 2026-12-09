@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .runtime.plugin import instantiate_plugin
-from .runtime.types import Remote, Shared, UserOptions
+from .runtime.types import Remote, ShareArgs, UserOptions
 
 ImportMode = Literal["installed", "bundled", False]
 
@@ -142,7 +142,7 @@ def share_installed(
     version: str | None = None,
     share_scope: str | list[str] | None = None,
     **share_config: Any,
-) -> Shared:
+) -> ShareArgs:
     """A share that provides the package installed in this process.
 
     When the package is not installed the share has no getter, so this process
@@ -150,7 +150,7 @@ def share_installed(
     """
     real = installed_version(import_name, distribution)
     getter = (lambda: (lambda: importlib.import_module(import_name))) if real else None
-    return Shared(version=version or real, get=getter, share_config=share_config, scope=share_scope)
+    return ShareArgs(version=version or real, get=getter, share_config=share_config, scope=share_scope)
 
 
 @dataclass
@@ -196,7 +196,7 @@ class FederationConfig:
                 spec.name, distribution=spec.distribution, share_scope=spec.share_scope, **spec.config
             )
             if spec.import_ == "installed"
-            else Shared(version=spec.version, share_config=spec.config, scope=spec.share_scope)
+            else ShareArgs(version=spec.version, share_config=spec.config, scope=spec.share_scope)
             for spec in self.shared.values()
         }
         return UserOptions(

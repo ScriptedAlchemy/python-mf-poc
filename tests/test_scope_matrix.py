@@ -20,8 +20,8 @@ from pathlib import Path
 
 import pytest
 
-from module_federation import LoadShareExtraOptions, ModuleFederation, Remote, Shared, create_instance
-from module_federation.container import ContainerScope, Manifest, ManifestRemote, ManifestShared, OwnedModule
+from module_federation import LoadShareExtraOptions, ModuleFederation, Remote, ShareArgs, create_instance
+from module_federation.container import ContainerScope, ManifestRemote, ManifestShared, OwnedModule
 from module_federation.server import serve_in_thread
 from support import StaticContainer, spawn, write_import_fixture
 
@@ -103,31 +103,10 @@ REMOTES = {"A": ("1.0.0", "^1.0.0", True), "B": ("1.0.0", "^1.0.0", True), "C": 
 
 
 def write_container(root, name, version, required, singleton):
-    files = container_files(name, version)
-    for rel, src in files.items():
-        path = root / name / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(src)
-    modules = {}
-    for rel in files:
-        dotted = rel.removesuffix(".py").replace("/", ".")
-        is_pkg = dotted.endswith(".__init__")
-        dotted = dotted.removesuffix(".__init__")
-        modules[dotted] = OwnedModule(dotted, rel, is_pkg)
-    manifest = Manifest(
-        id=name,
-        name=name,
-        version="1.0.0",
-        share_strategy="version-first",
-        share_scope="default",
-        exposes={"./widget": "widget", "./slow": "slow"},
+    return str(write_import_fixture(
+        root / name, container_files(name, version), {"./widget": "widget", "./slow": "slow"}, name=name,
         shared=[ManifestShared("mathutil", version, "bundled", singleton=singleton, required_version=required)],
-        remotes=[],
-        modules=modules,
-    )
-    path = root / name / "mf-manifest.json"
-    path.write_text(json.dumps(manifest.to_json()))
-    return str(path)
+    ))
 
 
 @pytest.fixture
@@ -142,7 +121,7 @@ def world(tmp_path):
         {
             "name": "host",
             "remotes": [Remote(name=n, entry=write_container(tmp_path, n, *spec)) for n, spec in REMOTES.items()],
-            "shared": {"mathutil": Shared(version="1.1.0", lib=lambda: host_math)},
+            "shared": {"mathutil": ShareArgs(version="1.1.0", lib=lambda: host_math)},
         }
     )
     widgets = {n: host.load_remote(f"{n}/widget") for n in "AB"}
@@ -243,7 +222,8 @@ def test_traceback_names_the_remote_file(world):
     with pytest.raises(RuntimeError) as info:
         world[1]["A"].boom()
     filename = info.value.__traceback__.tb_next.tb_frame.f_code.co_filename
-    assert Path(filename).parts[-2:] == ("A", "widget.py")
+    assert Path(filename).name == "widget.py"
+    assert Path(filename).parent.name.startswith("A.") and Path(filename).parent.suffix == ".zip"
     assert "raise RuntimeError('boom')" in "".join(info.traceback[-1].statement.lines)
 
 
@@ -462,14 +442,17 @@ def test_circular_imports_inside_a_container(tmp_path):
     assert host.load_remote("cycle/one").TOTAL == 3
 
 
-def test_a_failed_module_leaves_no_trace_and_can_be_retried(tmp_path):
+def test_a_failed_module_leaves_no_trace_and_can_be_retried(tmp_path, monkeypatch):
+    retry = types.ModuleType("mf_import_retry")
+    retry.fail = True
+    monkeypatch.setitem(sys.modules, retry.__name__, retry)
     root = tmp_path / "flaky"
     entry = write_import_fixture(
         root,
         {
             "widget.py": "def load():\n    import pkg.broken\n    return pkg.broken.VALUE\n",
             "pkg/__init__.py": "",
-            "pkg/broken.py": "PARTIAL = True\nraise RuntimeError('first attempt')\n",
+            "pkg/broken.py": "import mf_import_retry\nif mf_import_retry.fail:\n    raise RuntimeError('first attempt')\nVALUE = 'recovered'\n",
         },
         {"./widget": "widget"},
         name="flaky",
@@ -483,7 +466,7 @@ def test_a_failed_module_leaves_no_trace_and_can_be_retried(tmp_path):
     assert f"{prefix}.pkg.broken" not in sys.modules
     assert not hasattr(sys.modules[f"{prefix}.pkg"], "broken")
 
-    (root / "pkg" / "broken.py").write_text("VALUE = 'recovered'\n")
+    retry.fail = False
     assert widget.load() == "recovered"
 
 
@@ -509,6 +492,7 @@ def test_a_scope_released_while_a_module_executes_fails_that_import(tmp_path, im
 
 IMPORTLIB_USER = """
 import importlib
+import json
 import importlib.util
 import importlib.metadata as metadata
 from importlib import import_module, machinery
@@ -530,8 +514,7 @@ def shared():
     return import_module('mathutil') is mathutil, mathutil.PROVIDER
 
 def real():
-    import json
-    return (
+        return (
         import_module('json') is json,
         import_module('json.decoder') is json.decoder,
         import_module('.decoder', 'json') is json.decoder,
@@ -580,7 +563,7 @@ def importlib_user(tmp_path):
         {
             "name": "host",
             "remotes": [Remote("user", str(entry))],
-            "shared": {"mathutil": Shared(version="1.1.0", lib=lambda: host_math)},
+            "shared": {"mathutil": ShareArgs(version="1.1.0", lib=lambda: host_math)},
         }
     )
     yield host.load_remote("user/widget")

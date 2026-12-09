@@ -41,6 +41,8 @@ class ObservabilityEvent(TypedDict):
     error_type: str | None
     recovered: bool
     cached: bool
+    resource_type: hooks.ResourceType | None
+    url: str | None
 
 
 class ObservabilityOptions(TypedDict, total=False):
@@ -113,6 +115,7 @@ class _Observer(FederationRuntimePlugin):
         *, duration: float = 0.0, remote: str | None = None, expose: str | None = None,
         shared: str | None = None, scope: str | None = None, selected: Shared | None = None,
         error: BaseException | None = None, recovered: bool = False, cached: bool = False,
+        resource_type: hooks.ResourceType | None = None, url: str | None = None,
     ) -> None:
         if self._level == "error" and error is None or self._level == "summary" and status == "start":
             return
@@ -125,7 +128,7 @@ class _Observer(FederationRuntimePlugin):
             shared_version=selected.version if selected else None,
             shared_provider=selected.from_ if selected else None,
             error_code=getattr(error, "code", None), error_type=type(error).__name__ if error is not None else None,
-            cached=cached, recovered=recovered,
+            cached=cached, recovered=recovered, resource_type=resource_type, url=url,
         )
         self._logger.log(
             logging.WARNING if status == "error" else logging.INFO,
@@ -188,6 +191,15 @@ class _Observer(FederationRuntimePlugin):
         trace = self._find(context.get("id", remote) if context else remote)
         trace.standalone = context is None or context.get("initiator") != "load_remote"
         self._stage_start("load_entry", "remote_entry", trace, remote, context.get("expose") if context else None)
+
+    def fetch(self, args: hooks.FetchPayload) -> None:
+        context = args["resource_context"]
+        remote = args["remote_info"].name if args["remote_info"] else None
+        request_id = context.get("id") or remote or args["url"]
+        self._emit(
+            "fetch", "fetch", self._find(request_id), "start",
+            remote=remote, resource_type=context["resource_type"], url=args["url"],
+        )
 
     def after_load_entry(self, args: hooks.AfterLoadEntryPayload) -> None:
         context = args["resource_context"]

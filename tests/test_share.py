@@ -10,7 +10,7 @@ import logging
 
 import pytest
 
-from module_federation import FederationError, LoadShareExtraOptions, ModuleFederation, ShareConfig, Shared
+from module_federation import FederationError, LoadShareExtraOptions, ModuleFederation, ShareArgs, ShareConfig, Shared
 from module_federation.runtime.types import Loading
 from support import Calls, WarningCount
 
@@ -19,7 +19,7 @@ STRATEGIES = ["version-first", "loaded-first"]
 
 def provider(name, version, value=None):
     value = value if value is not None else f"{name}@{version}"
-    return Shared(version=version, get=lambda: (lambda: value))
+    return ShareArgs(version=version, get=lambda: (lambda: value))
 
 
 def join(consumer, host):
@@ -44,7 +44,7 @@ def test_caches_shared_factories_returned_by_synchronous_getters():
     factory = lambda: {"value": "shared"}  # noqa: E731
     get = Calls(lambda: factory)
     federation = ModuleFederation(
-        {"name": "@federation/sync-shared-cache", "remotes": [], "shared": {"sync-shared": Shared(version="1.0.0", get=get)}}
+        {"name": "@federation/sync-shared-cache", "remotes": [], "shared": {"sync-shared": ShareArgs(version="1.0.0", get=get)}}
     )
     assert federation.load_share("sync-shared") is factory
     assert federation.load_share("sync-shared") is factory
@@ -56,8 +56,8 @@ def test_caches_shared_factories_returned_by_synchronous_getters():
 
 
 def test_init_options_merges_new_packages_into_the_shared_options():
-    react = Shared(version="16.0.0", scope=["default"], share_config={"singleton": True, "required_version": "^16.0.0"}, get=lambda: lambda: "react")
-    react_dom = Shared(version="17.0.0", scope=["default", "sub2"], get=lambda: lambda: "react-dom")
+    react = ShareArgs(version="16.0.0", scope=["default"], share_config={"singleton": True, "required_version": "^16.0.0"}, get=lambda: lambda: "react")
+    react_dom = ShareArgs(version="17.0.0", scope=["default", "sub2"], get=lambda: lambda: "react-dom")
     gm = ModuleFederation({"name": "@federation/merge-shared", "remotes": [], "shared": {"react": react}})
     gm.init_options({"name": "@federation/merge-shared", "remotes": [], "shared": {"react-dom": react_dom}})
     assert set(gm.options.shared) == {"react", "react-dom"}
@@ -87,7 +87,7 @@ def test_config_without_get_or_lib_consumes_the_providers_copy():
     consumer = ModuleFederation(
         {
             "name": "@federation/shared-config-consumer",
-            "shared": {"react-dom": Shared(scope=["default"], share_config={"singleton": True, "required_version": "^16.0.0"})},
+            "shared": {"react-dom": ShareArgs(scope=["default"], share_config={"singleton": True, "required_version": "^16.0.0"})},
         }
     )
     host.initialize_sharing("default")
@@ -96,7 +96,7 @@ def test_config_without_get_or_lib_consumes_the_providers_copy():
 
 
 def test_config_without_get_or_lib_alone_yields_the_erroring_placeholder():
-    consumer = ModuleFederation({"name": "consumer", "shared": {"react-dom": Shared(version="16.0.0")}})
+    consumer = ModuleFederation({"name": "consumer", "shared": {"react-dom": ShareArgs(version="16.0.0")}})
     factory = consumer.load_share("react-dom")
     with pytest.raises(FederationError, match='neither "get" nor "lib" is provided'):
         factory()
@@ -126,12 +126,13 @@ def test_a_selected_record_without_a_getter_is_a_miss_that_publishes_nothing(str
         {
             "name": "missing-getter-host",
             "share_strategy": strategy,
-            "shared": {"pkg": Shared(version="1.0.0", get=local_get, share_config={"required_version": "^1.0.0", "singleton": False})},
+            "shared": {"pkg": ShareArgs(version="1.0.0", get=local_get, share_config={"required_version": "^1.0.0", "singleton": False})},
             "plugins": [{"name": "observe", "error_load_share": error_load_share, "after_load_share": after_load_share, "resolve_share": resolve_share}],
         }
     )
     record = Shared(
-        version="1.1.0", from_="provider-without-getter", scope=["default"], share_config=ShareConfig(required_version="^1.0.0")
+        version="1.1.0", get=None, from_="provider-without-getter", scope=["default"],
+        strategy="version-first", share_config=ShareConfig(required_version="^1.0.0")
     )
     host.share_scope_map["default"]["pkg"]["1.1.0"] = record
     context = {"module_id": "missing-getter-request"}
@@ -167,7 +168,7 @@ def test_an_undeclared_package_without_a_local_getter_is_not_registered():
 def test_an_existing_acquisition_is_used_even_when_its_getter_is_absent(state):
     factory = lambda: "existing"  # noqa: E731
     get = Calls(lambda: factory)
-    host = ModuleFederation({"name": "existing-acquisition-host", "shared": {"pkg": Shared(version="1.0.0", get=get)}})
+    host = ModuleFederation({"name": "existing-acquisition-host", "shared": {"pkg": ShareArgs(version="1.0.0", get=get)}})
     record = host.share_scope_map["default"]["pkg"]["1.0.0"]
     record.get = None
     if state == "factory":
@@ -185,7 +186,7 @@ def test_a_rejected_getter_acquisition_stays_cached_instead_of_retrying():
         raise failure
 
     get = Calls(fail)
-    host = ModuleFederation({"name": "rejected-getter-host", "shared": {"pkg": Shared(version="1.0.0", get=get)}})
+    host = ModuleFederation({"name": "rejected-getter-host", "shared": {"pkg": ShareArgs(version="1.0.0", get=get)}})
     with pytest.raises(RuntimeError) as first:
         host.load_share("pkg")
     assert first.value is failure
@@ -218,7 +219,7 @@ def test_a_loaded_compatible_provider_survives_the_local_fallback(strategy, outc
         {
             "name": "local-fallback-host",
             "share_strategy": strategy,
-            "shared": {"pkg": Shared(version="1.0.0", get=get_fallback, share_config={"singleton": False, "required_version": "^2.0.0"})},
+            "shared": {"pkg": ShareArgs(version="1.0.0", get=get_fallback, share_config={"singleton": False, "required_version": "^2.0.0"})},
         }
     )
     # Nothing registered satisfies ^2, so plain load_share acquires the local fallback.
@@ -237,7 +238,7 @@ def test_a_loaded_compatible_provider_survives_the_local_fallback(strategy, outc
         {
             "name": "compatible-peer",
             "share_strategy": strategy,
-            "shared": {"pkg": Shared(version="2.0.0", get=get_peer, share_config={"singleton": False, "required_version": "^2.0.0"})},
+            "shared": {"pkg": ShareArgs(version="2.0.0", get=get_peer, share_config={"singleton": False, "required_version": "^2.0.0"})},
         }
     )
     join(peer, host)
@@ -261,7 +262,7 @@ def test_the_published_fallback_serves_a_later_matching_consumer(strategy):
         {
             "name": "local-fallback-only",
             "share_strategy": strategy,
-            "shared": {"pkg": Shared(version="1.0.0", get=get, share_config={"singleton": False, "required_version": "^2.0.0"})},
+            "shared": {"pkg": ShareArgs(version="1.0.0", get=get, share_config={"singleton": False, "required_version": "^2.0.0"})},
         }
     )
     assert host.load_share("pkg") is factory
@@ -295,7 +296,7 @@ def test_a_completed_fallback_is_published_to_each_owning_scope(strategy):
             "name": "fallback-across-scopes",
             "share_strategy": strategy,
             "plugins": [_skip_first_resolution()],
-            "shared": {"pkg": Shared(version="1.0.0", get=get, scope=["default", "secondary"], share_config={"singleton": False, "required_version": "^1.0.0"})},
+            "shared": {"pkg": ShareArgs(version="1.0.0", get=get, scope=["default", "secondary"], share_config={"singleton": False, "required_version": "^1.0.0"})},
         }
     )
     assert host.load_share("pkg") is factory
@@ -310,7 +311,7 @@ def test_a_completed_fallback_is_available_to_the_next_load():
     factory = lambda: 42  # noqa: E731
     get = Calls(lambda: factory)
     host = ModuleFederation(
-        {"name": "sync-after-local-fallback", "plugins": [_skip_first_resolution()], "shared": {"pkg": Shared(version="1.0.0", get=get)}}
+        {"name": "sync-after-local-fallback", "plugins": [_skip_first_resolution()], "shared": {"pkg": ShareArgs(version="1.0.0", get=get)}}
     )
     assert host.load_share("pkg") is factory
     assert host.load_share("pkg") is factory
@@ -322,10 +323,10 @@ def test_a_completed_fallback_is_available_to_the_next_load():
 
 def two_providers(strategy, consumer_config):
     host = ModuleFederation(
-        {"name": "host", "share_strategy": strategy, "shared": {"lib": Shared(version="1.0.0", get=lambda: lambda: "host@1.0.0", share_config=consumer_config)}}
+        {"name": "host", "share_strategy": strategy, "shared": {"lib": ShareArgs(version="1.0.0", get=lambda: lambda: "host@1.0.0", share_config=consumer_config)}}
     )
     remote = ModuleFederation(
-        {"name": "remote", "share_strategy": strategy, "shared": {"lib": Shared(version="2.0.0", get=lambda: lambda: "remote@2.0.0", share_config=consumer_config)}}
+        {"name": "remote", "share_strategy": strategy, "shared": {"lib": ShareArgs(version="2.0.0", get=lambda: lambda: "remote@2.0.0", share_config=consumer_config)}}
     )
     host.initialize_sharing("default")
     join(remote, host)
@@ -368,8 +369,8 @@ def test_non_singleton_falls_back_to_a_satisfying_version():
 
 
 def test_default_version_zero_yields_to_any_real_version():
-    host = ModuleFederation({"name": "host", "shared": {"lib": Shared(get=lambda: lambda: "unversioned", share_config={"required_version": False})}})
-    remote = ModuleFederation({"name": "remote", "shared": {"lib": Shared(version="0.0.1", get=lambda: lambda: "real", share_config={"required_version": False})}})
+    host = ModuleFederation({"name": "host", "shared": {"lib": ShareArgs(get=lambda: lambda: "unversioned", share_config={"required_version": False})}})
+    remote = ModuleFederation({"name": "remote", "shared": {"lib": ShareArgs(version="0.0.1", get=lambda: lambda: "real", share_config={"required_version": False})}})
     host.initialize_sharing("default")
     join(remote, host)
     assert set(host.share_scope_map["default"]["lib"]) == {"0", "0.0.1"}
@@ -381,3 +382,25 @@ def test_use_in_records_every_consumer():
     host.load_share("lib")
     remote.load_share("lib")
     assert sorted(host.share_scope_map["default"]["lib"]["2.0.0"].use_in) == ["host", "remote"]
+
+
+def test_share_args_format_complete_records_and_keep_missing_requests_partial():
+    from module_federation.runtime.types import ShareRequest
+
+    seen = []
+    host = ModuleFederation({
+        "name": "host",
+        "shared": {"declared": ShareArgs(lib=lambda: 42)},
+        "plugins": [{"name": "observe", "before_load_share": lambda args: seen.append(args["share_info"])}],
+    })
+    record = host.options.shared["declared"][0]
+    assert isinstance(record, Shared)
+    assert record.version == "0" and record.scope == ["default"] and record.strategy == "version-first"
+    assert record.share_config.required_version == "^undefined"
+    assert record.get()() == 42
+
+    assert host.load_share("missing", LoadShareExtraOptions(custom_share_info={"scope": ["default"]})) is False
+    request, = seen
+    assert isinstance(request, ShareRequest)
+    assert request.version is None and request.share_config is None
+    assert "missing" not in host.share_scope_map["default"]

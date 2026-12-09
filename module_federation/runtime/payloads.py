@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 from .hooks import PluginSystem
 from .types import (
     CallFrom, Factory, InitScope, Loading, Options, PreloadRemoteArgs, Remote,
-    RemoteEntryExports, RemoteEntryInitOptions, RemoteInfo, Shared, ShareInfos,
+    RemoteEntryExports, RemoteEntryInitOptions, RemoteInfo, Shared, ShareInfos, ShareRequest,
     ShareScope, ShareScopeMap, UserOptions,
 )
 
@@ -40,10 +40,13 @@ class InitContainerPayload(BeforeInitContainerPayload):
     remote_entry_exports: RemoteEntryExports
 
 
+ResourceType = Literal["remote_entry", "manifest", "archive"]
+
+
 class ResourceContext(TypedDict):
     initiator: NotRequired[Literal["load_remote", "preload_remote", "load_share"]]
     id: NotRequired[str]
-    resource_type: Literal["remote_entry", "manifest", "module"]
+    resource_type: ResourceType
     url: str
     expose: NotRequired[str | None]
 
@@ -58,6 +61,15 @@ class FetchPayload(TypedDict):
     init: FetchOptions
     remote_info: RemoteInfo | None
     resource_context: ResourceContext
+
+
+ImportKind = Literal["remote", "shared", "owned", "external"]
+
+
+class ResolveImportPayload(_Origin):
+    name: str
+    importer: str
+    kind: ImportKind
 
 
 class LoadEntryPayload(_Origin):
@@ -223,7 +235,7 @@ class AfterRegisterSharePayload(BeforeRegisterSharePayload):
 
 class BeforeLoadSharePayload(_Origin):
     pkg_name: str
-    share_info: Shared
+    share_info: Shared | ShareRequest
     shared: ShareInfos
     load_context: dict[str, Any] | None
 
@@ -234,7 +246,7 @@ class LoadSharePayload(BeforeLoadSharePayload):
 
 class AfterLoadSharePayload(_Origin):
     pkg_name: str
-    share_info: Shared | None
+    share_info: Shared | ShareRequest | None
     selected_shared: Shared | None
     shared: ShareInfos
     share_scope_map: ShareScopeMap
@@ -244,7 +256,7 @@ class AfterLoadSharePayload(_Origin):
 
 class ErrorLoadSharePayload(_Origin):
     pkg_name: str
-    share_info: Shared | None
+    share_info: Shared | ShareRequest | None
     shared: ShareInfos
     share_scope_map: ShareScopeMap
     lifecycle: Literal["load_share"]
@@ -258,7 +270,7 @@ class ResolveSharePayload(TypedDict):
     scope: str
     pkg_name: str
     version: str
-    share_info: Shared
+    share_info: Shared | ShareRequest
     resolver: Callable[[], Shared | None]
     load_context: dict[str, Any] | None
 
