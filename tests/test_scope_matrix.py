@@ -243,7 +243,7 @@ def test_traceback_names_the_remote_file(world):
     with pytest.raises(RuntimeError) as info:
         world[1]["A"].boom()
     filename = info.value.__traceback__.tb_next.tb_frame.f_code.co_filename
-    assert filename.endswith("/A/widget.py")
+    assert Path(filename).parts[-2:] == ("A", "widget.py")
     assert "raise RuntimeError('boom')" in "".join(info.traceback[-1].statement.lines)
 
 
