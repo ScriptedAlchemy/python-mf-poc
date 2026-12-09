@@ -9,6 +9,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from .errors import error, warn
+from .global_state import federation_lock
 from .hooks import SyncWaterfallHook
 from .semver import js_number, satisfy
 from .types import (
@@ -147,12 +148,28 @@ def is_loaded(shared: Shared) -> bool:
     return bool(shared.loaded) or callable(shared.lib)
 
 
+def acquiring_elsewhere(shared: Shared) -> bool:
+    """Another thread is acquiring this record right now.
+
+    JS decides on ``loaded`` alone because its callers interleave only at an
+    ``await``. A thread can arrive in the middle of another thread's
+    acquisition, and it must decide as if that acquisition had finished, or
+    one singleton would be loaded twice. The thread running an acquisition
+    still sees its own record as not loaded, as JS does.
+    """
+    return shared.loading is not None and shared.loading.in_flight_elsewhere
+
+
 def _is_loading_or_loaded(shared: Shared) -> bool:
     return is_loaded(shared) or bool(shared.loading)
 
 
 def find_singleton_version_order_by_version(versions: Mapping[str, Shared]) -> Any:
-    return find_version(versions, lambda prev, cur: not is_loaded(versions[prev]) and version_lt(prev, cur))
+    def callback(prev: str, cur: str) -> bool:
+        claimed = is_loaded(versions[prev]) or acquiring_elsewhere(versions[prev])
+        return not claimed and version_lt(prev, cur)
+
+    return find_version(versions, callback)
 
 
 def find_singleton_version_order_by_loaded(versions: Mapping[str, Shared]) -> Any:
@@ -168,63 +185,93 @@ def find_singleton_version_order_by_loaded(versions: Mapping[str, Shared]) -> An
     return find_version(versions, callback)
 
 
+def _first_versions(
+    share_scope_map: ShareScopeMap, pkg_name: str, share_info: Shared
+) -> tuple[str, dict[str, Shared], Any] | None:
+    """The first of the share's scopes that has the package, with its preferred version. The caller holds the lock."""
+    scope = DEFAULT_SCOPE if share_info.scope is None else share_info.scope
+    for sc in scope if isinstance(scope, list) else [scope]:
+        versions = get_shared_versions(share_scope_map.get(sc), pkg_name)
+        if share_info.share_config is None or not versions:
+            continue
+        find = (
+            find_singleton_version_order_by_loaded
+            if share_info.strategy == "loaded-first"
+            else find_singleton_version_order_by_version
+        )
+        return sc, versions, find(versions)
+    return None
+
+
+def _default_share(
+    share_scope_map: ShareScopeMap, sc: str, pkg_name: str, share_info: Shared, versions: dict[str, Shared], max_version: Any
+) -> Shared | None:
+    """What the default resolver selects, before its singleton version check. The caller holds the lock."""
+    shared = share_scope_map[sc][pkg_name].get(max_version)
+    config = share_info.share_config
+    required = config.required_version
+    if config.singleton or required is False or required == "*" or satisfy(max_version, required):
+        return shared
+    return next((versions[key] for key in js_keys(versions) if satisfy(key, required)), None)
+
+
+def is_default_share(share_scope_map: ShareScopeMap, pkg_name: str, share_info: Shared, shared: Shared | None) -> bool:
+    """Whether default resolution selects ``shared`` right now. The caller holds the lock."""
+    found = _first_versions(share_scope_map, pkg_name, share_info)
+    if found is None:
+        return shared is None
+    return _default_share(share_scope_map, found[0], pkg_name, share_info, found[1], found[2]) is shared
+
+
 def get_registered_share(
     local_share_scope_map: ShareScopeMap | None,
     pkg_name: str,
     share_info: Shared,
     resolve_share: SyncWaterfallHook,
     load_context: dict[str, Any] | None = None,
-) -> Shared | None:
-    """The resolver returns the selected record directly; JS wraps it with a tree-shaking flag."""
+) -> tuple[Shared | None, bool]:
+    """Returns the selected record and whether default resolution selected it.
+
+    The resolver returns the record directly; JS wraps it with a tree-shaking flag.
+    """
     if local_share_scope_map is None:
-        return None
+        return None, False
+    with federation_lock:
+        found = _first_versions(local_share_scope_map, pkg_name, share_info)
+    if found is None:
+        return None, True
+    sc, versions, max_version = found
     share_config = share_info.share_config
-    scope = DEFAULT_SCOPE if share_info.scope is None else share_info.scope
-    for sc in scope if isinstance(scope, list) else [scope]:
-        versions = get_shared_versions(local_share_scope_map.get(sc), pkg_name)
-        if share_config is None or not versions:
-            continue
-        required = share_config.required_version
-        find = (
-            find_singleton_version_order_by_loaded
-            if share_info.strategy == "loaded-first"
-            else find_singleton_version_order_by_version
-        )
-        max_version = find(versions)
+    required = share_config.required_version
+    defaults: list[Shared | None] = []
 
-        def default_resolver(sc: str = sc, versions: dict[str, Shared] = versions, max_version: Any = max_version) -> Shared | None:
-            shared = params["share_scope_map"][sc][pkg_name].get(max_version)
-            if share_config.singleton:
-                if isinstance(required, str) and not satisfy(max_version, required):
-                    msg = (
-                        f"Version {max_version} from {max_version and shared.from_} of shared singleton module "
-                        f"{pkg_name} does not satisfy the requirement of {share_info.from_} which needs {required})"
-                    )
-                    if share_config.strict_version:
-                        error(msg)
-                    warn(msg)
-                return shared
-            if required is False or required == "*":
-                return shared
-            if satisfy(max_version, required):
-                return shared
-            for version_key in js_keys(versions):
-                if satisfy(version_key, required):
-                    return versions[version_key]
-            return None
+    def default_resolver() -> Shared | None:
+        with federation_lock:
+            shared = _default_share(params["share_scope_map"], sc, pkg_name, share_info, versions, max_version)
+        if params["share_scope_map"] is local_share_scope_map:
+            defaults.append(shared)
+        if share_config.singleton and isinstance(required, str) and not satisfy(max_version, required):
+            msg = (
+                f"Version {max_version} from {max_version and shared.from_} of shared singleton module "
+                f"{pkg_name} does not satisfy the requirement of {share_info.from_} which needs {required})"
+            )
+            if share_config.strict_version:
+                error(msg)
+            warn(msg)
+        return shared
 
-        params: dict[str, Any] = {
-            "share_scope_map": local_share_scope_map,
-            "scope": sc,
-            "pkg_name": pkg_name,
-            "version": max_version,
-            "share_info": share_info,
-            "resolver": default_resolver,
-            "load_context": load_context,
-        }
-        resolved = resolve_share.emit(params) or params
-        return resolved["resolver"]()
-    return None
+    params: dict[str, Any] = {
+        "share_scope_map": local_share_scope_map,
+        "scope": sc,
+        "pkg_name": pkg_name,
+        "version": max_version,
+        "share_info": share_info,
+        "resolver": default_resolver,
+        "load_context": load_context,
+    }
+    resolved = resolve_share.emit(params) or params
+    shared = resolved["resolver"]()
+    return shared, bool(defaults) and defaults[-1] is shared
 
 
 def _merge_custom(base: Shared | None, custom: Mapping[str, Any] | None) -> Shared:
