@@ -144,3 +144,71 @@ def test_consume_only_without_required_version_uses_the_host_provider(tmp_path):
     })
 
     assert host.load_remote("consumer/api").VALUE is sys.modules["pluggy"].PluginManager
+
+
+def test_failed_rebuild_preserves_the_last_usable_output(tmp_path):
+    out = build_project(write_project(tmp_path))
+    manifest = (out / "mf-manifest.json").read_bytes()
+    write_project(tmp_path, {"./api": "missing"})
+    with pytest.raises(BuildError, match="BUILD-001"):
+        build_project(tmp_path)
+    assert (out / "mf-manifest.json").read_bytes() == manifest
+    host = create_instance({"name": "host", "remotes": [Remote("inventory", str(out / "mf-manifest.json"))]})
+    assert host.load_remote("inventory/api").report()["level"] == "widget:north"
+
+
+def test_build_refuses_to_replace_an_unrelated_output_directory(tmp_path):
+    project = tmp_path / "src"
+    project.mkdir()
+    write_project(project)
+    out = tmp_path / "other"
+    out.mkdir()
+    data = out / "notes.txt"
+    data.write_text("keep this")
+    (out / "mf-manifest.json").write_text("{}")
+    with pytest.raises(BuildError, match="not a federation build"):
+        build_project(project, out)
+    assert data.read_text() == "keep this"
+
+
+def test_successful_rebuild_replaces_old_sources(tmp_path):
+    out = build_project(write_project(tmp_path))
+    (tmp_path / "settings.py").unlink()
+    build_project(tmp_path)
+    assert not (out / "settings.py").exists()
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda manifest: manifest["python"]["modules"][0].update(name="invalid-name"),
+        lambda manifest: manifest["python"]["modules"][0].update(file="../outside.py"),
+        lambda manifest: manifest["python"]["modules"][0].update(file="C:\\outside.py"),
+        lambda manifest: manifest["python"]["modules"][0].update(package="false"),
+        lambda manifest: manifest["python"]["modules"].append(manifest["python"]["modules"][0]),
+        lambda manifest: manifest["exposes"][0].update(module="missing"),
+        lambda manifest: manifest["exposes"][0].update(path="./../bad"),
+    ],
+)
+def test_invalid_owned_modules_and_exposes_are_rejected_at_manifest_load(tmp_path, edit):
+    out = build_project(write_project(tmp_path))
+    entry = out / "mf-manifest.json"
+    manifest = json.loads(entry.read_text())
+    edit(manifest)
+    entry.write_text(json.dumps(manifest))
+    host = create_instance({"name": "host", "remotes": [Remote("inventory", str(entry))]})
+    with pytest.raises(FederationError) as error:
+        host.load_remote("inventory/api")
+    assert error.value.code == "RUNTIME-013"
+
+
+def test_namespace_package_build_and_expose(tmp_path):
+    (tmp_path / "space" / "inner").mkdir(parents=True)
+    (tmp_path / "space" / "inner" / "api.py").write_text("from ...settings import VALUE")
+    (tmp_path / "settings.py").write_text("VALUE = 7")
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.federation]\nname = "inventory"\n[tool.federation.exposes]\n"./api" = "space.inner.api"\n'
+    )
+    entry = build_project(tmp_path) / "mf-manifest.json"
+    host = create_instance({"name": "host", "remotes": [Remote("inventory", str(entry))]})
+    assert host.load_remote("inventory/api").VALUE == 7
