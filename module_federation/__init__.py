@@ -16,7 +16,7 @@ from .container import Container, load_container, manifest_plugin
 from .runtime.core import ModuleFederation
 from .runtime.errors import RUNTIME_009, FederationError, coded_error
 from .runtime.global_state import FEDERATION, register_global_plugins, set_global_federation_instance
-from .runtime.plugin import FederationRuntimePlugin
+from .runtime.plugin import FederationRuntimePlugin, instantiate_plugin
 from .runtime.semver import satisfy
 from .runtime.types import (
     LoadShareExtraOptions,
@@ -104,12 +104,8 @@ def register_remotes(remotes: list[Remote | dict[str, Any]], force: bool = False
 
 
 def discover_plugins() -> list[Any]:
-    """Load explicitly installed plugins and invoke zero-argument factories."""
-    plugins = []
-    for entry in metadata.entry_points(group="module_federation.plugins"):
-        target = entry.load()
-        plugins.append(target() if callable(target) and (isinstance(target, type) or not getattr(target, "name", None)) else target)
-    return plugins
+    """Load explicitly installed plugin objects or factories."""
+    return [instantiate_plugin(entry.load()) for entry in metadata.entry_points(group="module_federation.plugins")]
 
 
 def register_plugins(plugins: list[Any]) -> None:

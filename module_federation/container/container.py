@@ -33,7 +33,7 @@ from ..runtime.types import (
     SharedGetter,
     UserOptions,
 )
-from .manifest import Manifest, ManifestShared
+from .manifest import Manifest, ManifestShared, register_container_plugins
 from .scope import ContainerScope
 from .source import Source, fetch_text, is_url
 
@@ -70,7 +70,6 @@ class Container:
                 plugins=[manifest_plugin()],
             )
         )
-        set_global_federation_instance(self.instance)
         self.scope = ContainerScope(
             manifest.name,
             manifest.modules,
@@ -81,6 +80,8 @@ class Container:
         )
         self._init_tokens: dict[str, InitToken] = {}
         self._consumed: dict[str, ModuleType] = {}
+        register_container_plugins(self)
+        set_global_federation_instance(self.instance)
 
     @property
     def exposes(self) -> list[str]:

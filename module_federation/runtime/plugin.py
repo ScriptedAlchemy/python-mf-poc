@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from difflib import get_close_matches
-from inspect import getattr_static
+from inspect import getattr_static, signature
 from typing import TYPE_CHECKING, Any, Literal
 
 from . import payloads
@@ -124,6 +124,31 @@ class FederationRuntimePlugin:
 
     def init_container_share_scope_map(self, args: payloads.InitContainerShareScopeMapPayload) -> payloads.InitContainerShareScopeMapPayload | None:
         return None
+
+
+def instantiate_plugin(target: Any, options: dict[str, Any] | None = None) -> Any:
+    if not isinstance(target, type) and plugin_name(target):
+        if options is not None:
+            raise TypeError("plugin options require a factory")
+        return target
+    if not callable(target):
+        raise TypeError("expected a named plugin or a plugin factory")
+    params = signature(target)
+    args: tuple[Any, ...] = (options,) if options is not None else ()
+    try:
+        params.bind(*args)
+    except TypeError:
+        if options is not None:
+            raise TypeError("plugin factory must accept the options as one argument") from None
+        args = ({},)
+        try:
+            params.bind(*args)
+        except TypeError:
+            raise TypeError("plugin factory must accept zero or one argument") from None
+    plugin = target(*args)
+    if not plugin_name(plugin):
+        raise TypeError("plugin factory must return a named plugin")
+    return plugin
 
 
 def _plugins_to_register(plugins: list[Any] | None) -> list[Any]:

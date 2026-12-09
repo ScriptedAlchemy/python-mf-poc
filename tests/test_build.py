@@ -256,3 +256,44 @@ def test_manifest_fetch_failure_can_recover_through_load_entry_error():
         "plugins": [{"name": "retry", "load_entry_error": recover}],
     })
     assert host.load_remote("inventory/api") == 7
+
+
+@pytest.mark.parametrize(
+    ("section", "typo", "known"),
+    [
+        (lambda data: data, "metaDat", "metaData"),
+        (lambda data: data["metaData"], "shareScop", "shareScope"),
+        (lambda data: data["metaData"]["buildInfo"], "buildVerion", "buildVersion"),
+        (lambda data: data["shared"][0], "requiredVerion", "requiredVersion"),
+        (lambda data: data["remotes"][0], "alais", "alias"),
+        (lambda data: data["exposes"][0], "modul", "module"),
+        (lambda data: data["python"], "moduls", "modules"),
+        (lambda data: data["python"]["modules"][0], "pakage", "package"),
+    ],
+)
+def test_unknown_manifest_fields_report_the_nearest_key(tmp_path, section, typo, known):
+    dist = build_project(write_project(tmp_path), remotes={"unloaded": "http://example.invalid/mf-manifest.json"})
+    entry = dist / "mf-manifest.json"
+    data = json.loads(entry.read_text())
+    section(data)[typo] = "typo"
+    entry.write_text(json.dumps(data))
+    host = create_instance({"name": "host", "remotes": [Remote("inventory", str(entry))]})
+    with pytest.raises(FederationError) as info:
+        host.load_remote("inventory/api")
+    assert info.value.code == "RUNTIME-013"
+    assert repr(typo) in str(info.value)
+    assert repr(known) in str(info.value)
+
+
+def test_manifest_allows_unused_fields_from_the_sdk(tmp_path):
+    from module_federation.container.manifest import Manifest
+
+    dist = build_project(write_project(tmp_path), remotes={"unloaded": "http://example.invalid/mf-manifest.json"})
+    entry = dist / "mf-manifest.json"
+    data = json.loads(entry.read_text())
+    data["metaData"].update(ssrPublicPath="/", ssrRemoteEntry={"type": "esm"}, types={"api": "types.zip"})
+    data["metaData"]["buildInfo"].update(hash="build", plugins=[], target=["consumer"])
+    data["shared"][0].update(layer="node", fallback="entry.js", fallbackType="esm")
+    data["remotes"][0].update(version="1.0.0")
+    data["exposes"][0].update(layer="node", requiredShared=[{"name": "iniconfig"}])
+    assert Manifest.parse(data, str(entry)).name == "inventory"

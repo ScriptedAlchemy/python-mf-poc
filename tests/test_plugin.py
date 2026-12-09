@@ -167,3 +167,69 @@ def test_discovery_loads_only_the_plugin_entry_point_group(monkeypatch):
     assert calls == []
     assert mf.discover_plugins() == [plugin]
     assert calls == ["load"]
+
+
+def test_configured_plugin_runs_on_its_host(tmp_path, monkeypatch):
+    from module_federation import Remote, create_instance
+    from module_federation.config import load_config
+    from support import StaticContainer
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.federation]\nname = "host"\n'
+        'runtimePlugins = [["host_plugin:make", {tag = "from-config"}], "host_plugin:plugin"]\n'
+        '[tool.federation.remotes]\nchild = {entry = "original", alias = "alias", shareScope = "isolated"}\n'
+    )
+    (tmp_path / "host_plugin.py").write_text(
+        'from module_federation import FederationRuntimePlugin\n'
+        'events = []\n'
+        'class Plugin(FederationRuntimePlugin):\n'
+        '    name = "configured-host"\n'
+        '    def before_request(self, args):\n'
+        '        events.append((self.tag, args["origin"].name, args["id"]))\n'
+        'def make(options):\n'
+        '    p = Plugin()\n'
+        '    p.tag = options["tag"]\n'
+        '    return p\n'
+        'plugin = {"name": "plugin-object", "init": lambda args: events.append(args["origin"].name)}\n'
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    import host_plugin
+
+    opts = load_config(tmp_path).user_options(remotes={"child": "replacement"})
+    assert opts.remotes[0].entry == "replacement"
+    assert opts.remotes[0].alias == "alias"
+    assert opts.remotes[0].share_scope == "isolated"
+    opts.remotes[0] = Remote("child", StaticContainer({"./value": lambda: 3}), alias="alias", type="module")
+    host = create_instance(opts)
+    assert host.load_remote("alias/value") == 3
+    assert host_plugin.events == ["host", ("from-config", "host", "alias/value")]
+
+
+def test_shipped_plugin_runs_only_on_its_container(tmp_path, monkeypatch):
+    from module_federation import Remote, create_instance
+    from module_federation.build import build_project
+    from module_federation.server import serve_in_thread
+
+    remote = tmp_path / "shipped"
+    remote.mkdir()
+    (remote / "pyproject.toml").write_text(
+        '[tool.federation]\nname = "shipped"\nruntimePlugins = ["remote_plugin:create"]\n'
+        '[tool.federation.exposes]\n"./value" = "value"\n'
+    )
+    (remote / "remote_plugin.py").write_text(
+        'events = []\n'
+        'def create():\n'
+        '    return {"name": "remote-only", "init": lambda args: events.append(args["origin"].name)}\n'
+    )
+    (remote / "value.py").write_text('from remote_plugin import events\n')
+    (tmp_path / "remote_plugin.py").write_text('raise AssertionError("host module imported")\n')
+    monkeypatch.syspath_prepend(str(tmp_path))
+    server, base = serve_in_thread(build_project(remote))
+    try:
+        host = create_instance({"name": "host", "remotes": [Remote("shipped", f"{base}mf-manifest.json")]})
+        result = host.load_remote("shipped/value")
+        assert result.events == ["shipped"]
+        assert "remote-only" not in {plugin.get("name") for plugin in host.options.plugins}
+    finally:
+        server.shutdown()
+        server.server_close()
