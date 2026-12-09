@@ -120,3 +120,50 @@ def test_an_explicit_plugin_wins_over_a_global_plugin_with_the_same_name():
     ModuleFederation({"name": "same-name-host", "plugins": [{"name": "same-name-plugin", "apply": explicit_apply}]})
     assert explicit_apply.count == 1
     assert global_apply.count == 0
+
+
+def test_misspelled_hooks_warn_without_rejecting_the_plugin(caplog):
+    class Plugin:
+        name = "diagnostics"
+
+        def error_load_remotes(self, args):
+            raise AssertionError("a misspelled hook must not be called")
+
+        def _helper(self):
+            pass
+
+    ModuleFederation({
+        "name": "host",
+        "plugins": [Plugin(), {"name": "apply-typo", "apply": lambda _: {"before_requst": lambda args: args}}],
+    })
+    assert "diagnostics" in caplog.text
+    assert "'error_load_remotes'" in caplog.text
+    assert "'error_load_remote'" in caplog.text
+    assert "apply-typo" in caplog.text
+    assert "'before_requst'" in caplog.text
+    assert "'before_request'" in caplog.text
+    assert "_helper" not in caplog.text
+
+
+def test_discovery_loads_only_the_plugin_entry_point_group(monkeypatch):
+    from importlib import metadata
+
+    import module_federation as mf
+
+    plugin = {"name": "installed"}
+    calls = []
+
+    class EntryPoint:
+        def load(self):
+            calls.append("load")
+            return plugin
+
+    def entry_points(*, group):
+        assert group == "module_federation.plugins"
+        return [EntryPoint()]
+
+    monkeypatch.setattr(metadata, "entry_points", entry_points)
+    mf.create_instance({"name": "host"})
+    assert calls == []
+    assert mf.discover_plugins() == [plugin]
+    assert calls == ["load"]

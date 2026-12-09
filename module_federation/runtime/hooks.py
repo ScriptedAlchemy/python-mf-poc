@@ -66,12 +66,20 @@ class SeriesHook(SyncHook):
 
 class FetchHook(SeriesHook):
     def _invoke(self, listener: Callable[..., Any], data: tuple[Any, ...]) -> Any:
-        if len(data) == 4:
+        if len(data) != 4:
+            return listener(*data)
+        try:
+            parameters = signature(listener)
+        except (TypeError, ValueError):
+            return listener(*data)
+        for positional in (data, data[:3]):
             try:
-                signature(listener).bind(*data)
-            except (TypeError, ValueError):
-                return listener(*data[:3])
-        return listener(*data)
+                parameters.bind(*positional)
+            except TypeError:
+                continue
+            return listener(*positional)
+        url, init, remote_info, resource_context = data
+        return listener({"url": url, "init": init, "remote_info": remote_info, "resource_context": resource_context})
 
 
 def check_return_data(original: Any, returned: Any) -> bool:

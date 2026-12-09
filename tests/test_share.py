@@ -144,7 +144,7 @@ def test_a_selected_record_without_a_getter_is_a_miss_that_publishes_nothing(str
     assert after_load_share.count == 0
     assert error_load_share.count == 4
     last = error_load_share.calls[-1][0]
-    assert last["lifecycle"] == "loadShare" and last["pkg_name"] == "pkg" and last["recovered"] is True
+    assert last["lifecycle"] == "load_share" and last["pkg_name"] == "pkg" and last["recovered"] is True
     assert last["load_context"] == context
 
     factory = lambda: "available"  # noqa: E731

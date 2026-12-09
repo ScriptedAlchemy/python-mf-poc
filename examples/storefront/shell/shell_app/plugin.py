@@ -39,7 +39,7 @@ class StorefrontPlugin:
 
     def error_load_remote(self, args: dict[str, Any]) -> ModuleType | None:
         error = args["error"]
-        if args["lifecycle"] != "onLoad" or getattr(error, "code", None) not in UNREACHABLE:
+        if args["lifecycle"] != "on_load" or getattr(error, "code", None) not in UNREACHABLE:
             return None
         reason = str(error).splitlines()[0]
         self.degraded[args["id"]] = reason
