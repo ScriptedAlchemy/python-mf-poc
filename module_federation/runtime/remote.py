@@ -308,8 +308,12 @@ class RemoteHandler:
             )
 
     def remove_remote(self, remote: Remote) -> None:
-        with federation_lock:
-            released = self._remove(remote)
+        released: list[Any] = []
+        try:
+            with federation_lock:
+                released = self._remove(remote)
+        except Exception as exc:
+            logger.error(f"removeRemote failed: {exc}")
         self._dispose_removed(released)
 
     @staticmethod
@@ -321,13 +325,9 @@ class RemoteHandler:
 
     def _remove(self, remote: Remote) -> list[Any]:
         """Forgets a remote and returns the entries nothing holds any more. The caller holds the federation lock."""
-        try:
-            self.host.options.remotes[:] = [item for item in self.host.options.remotes if item.name != remote.name]
-            module = self.host.module_cache.pop(remote.name, None)
-            return self._release_module(module) if module is not None else []
-        except Exception as exc:
-            logger.error(f"removeRemote failed: {exc}")
-            return []
+        self.host.options.remotes[:] = [item for item in self.host.options.remotes if item.name != remote.name]
+        module = self.host.module_cache.pop(remote.name, None)
+        return self._release_module(module) if module is not None else []
 
     def _release_module(self, module: Module) -> list[Any]:
         """Drops what ``module`` alone kept alive and returns the entries to dispose once the lock is released."""
