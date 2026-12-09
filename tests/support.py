@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future
 from typing import Any
 
+from module_federation.container import Manifest, OwnedModule
 from module_federation.runtime.core import ModuleFederation
 
 
@@ -98,3 +100,30 @@ def in_threads(*fns: Callable[[], Any], timeout: float = 10) -> list[tuple[str, 
         error = future.exception(timeout)
         outcomes.append(("error", error) if error is not None else ("ok", future.result()))
     return outcomes
+
+
+def write_import_fixture(root, files, exposes, *, name, remotes=(), shared=()):
+    """Writes a built container to ``root`` and returns the path of its manifest."""
+    modules = {}
+    root.mkdir(parents=True)
+    for file, source in files.items():
+        path = root / file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source)
+        module = file.removesuffix(".py").replace("/", ".")
+        package = module.endswith(".__init__")
+        module = module.removesuffix(".__init__")
+        modules[module] = OwnedModule(module, file, package)
+    manifest = Manifest(name, name, "1.0.0", "version-first", "default", exposes, list(shared), list(remotes), modules)
+    path = root / "mf-manifest.json"
+    path.write_text(json.dumps(manifest.to_json()))
+    return path
+
+
+def write_distribution(site, name, version, source):
+    """Writes an importable module with distribution metadata, so ``import = "installed"`` finds a version."""
+    info = site / f"{name}-{version}.dist-info"
+    info.mkdir(parents=True)
+    (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
+    (info / "top_level.txt").write_text(f"{name}\n")
+    (site / f"{name}.py").write_text(source)

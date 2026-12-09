@@ -15,7 +15,6 @@ be one object.
 """
 
 import importlib
-import json
 import random
 import shutil
 import sys
@@ -26,8 +25,8 @@ from collections import Counter
 import pytest
 
 from module_federation import LoadShareExtraOptions, Remote, create_instance
-from module_federation.container import Manifest, ManifestRemote, ManifestShared, OwnedModule
-from support import in_threads
+from module_federation.container import ManifestRemote, ManifestShared
+from support import in_threads, write_distribution, write_import_fixture
 
 ROUNDS = 8
 THREADS = 8
@@ -67,31 +66,17 @@ def container_files(name):
 
 
 def write_container(root, name):
-    files = container_files(name)
-    modules = {}
-    for file, source in files.items():
-        path = root / name / file
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(source)
-        dotted = file.removesuffix(".py").replace("/", ".")
-        package = dotted.endswith(".__init__")
-        dotted = dotted.removesuffix(".__init__")
-        modules[dotted] = OwnedModule(dotted, file, package)
-    manifest = Manifest(
-        id=name,
+    write_import_fixture(
+        root / name,
+        container_files(name),
+        {"./entry": "entry", "./theme": "theme"},
         name=name,
-        version="1.0.0",
-        share_strategy="version-first",
-        share_scope="default",
-        exposes={"./entry": "entry", "./theme": "theme"},
         shared=[
             ManifestShared("stresslib", "1.0.0", "bundled" if name != "gamma" else False, singleton=True, required_version="^1.0.0"),
             ManifestShared(INSTALLED, "1.2.3", "installed", singleton=True),
         ],
         remotes=[ManifestRemote(RING[name], f"../{RING[name]}/mf-manifest.json")],
-        modules=modules,
     )
-    (root / name / "mf-manifest.json").write_text(json.dumps(manifest.to_json()))
 
 
 @pytest.fixture
@@ -101,10 +86,7 @@ def stress_world(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, events.__name__, events)
 
     site = tmp_path / "site"
-    (site / f"{INSTALLED}-1.2.3.dist-info").mkdir(parents=True)
-    (site / f"{INSTALLED}-1.2.3.dist-info" / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {INSTALLED}\nVersion: 1.2.3\n")
-    (site / f"{INSTALLED}-1.2.3.dist-info" / "top_level.txt").write_text(f"{INSTALLED}\n")
-    (site / f"{INSTALLED}.py").write_text(RECORD.format(pause=0.01) + "TOKEN = object()\nDONE = True\n")
+    write_distribution(site, INSTALLED, "1.2.3", RECORD.format(pause=0.01) + "TOKEN = object()\nDONE = True\n")
     monkeypatch.syspath_prepend(str(site))
     importlib.invalidate_caches()
 

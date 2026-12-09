@@ -5,11 +5,16 @@ load or ``dispose`` runs while the calling thread holds it, and a thread that
 waits for another thread's load waits on that load, not on the lock.
 """
 
+import importlib
+import sys
 import threading
+import types
 
-from module_federation import LoadShareExtraOptions, ModuleFederation, Remote, Shared
+from module_federation import LoadShareExtraOptions, ModuleFederation, Remote, Shared, create_instance
+from module_federation.container import ManifestShared
 from module_federation.runtime.global_state import federation_lock
-from support import InstanceContainer, StaticContainer, in_threads
+from module_federation.server import serve_in_thread
+from support import InstanceContainer, StaticContainer, in_threads, write_distribution, write_import_fixture
 
 HOOKS = [
     "before_init", "init", "before_init_container", "init_container",
@@ -87,6 +92,50 @@ def test_no_callout_runs_while_the_federation_lock_is_held():
     expected = {*HOOKS, "getter", "factory", "container init", "container get", "expose factory", "load_entry"}
     assert expected - {"get_module_factory"} <= set(held.seen)
     assert [label for label, was_held in held.seen.items() if was_held] == []
+
+
+def test_fetches_container_modules_and_shared_packages_run_outside_the_federation_lock(tmp_path, monkeypatch):
+    held = Held()
+    probe = types.ModuleType("mf_lock_probe")
+    probe.note = held.note
+    monkeypatch.setitem(sys.modules, probe.__name__, probe)
+    note = "import mf_lock_probe\nmf_lock_probe.note({!r})\n"
+    write_distribution(tmp_path / "site", "mf_lock_installed", "1.0.0", note.format("installed package"))
+    monkeypatch.syspath_prepend(str(tmp_path / "site"))
+    importlib.invalidate_caches()
+    write_import_fixture(
+        tmp_path / "locked",
+        {
+            "widget.py": note.format("module") + "import bundledlib\nimport mf_lock_installed\ndef later():\n    import lazy\n",
+            "lazy.py": note.format("lazy module"),
+            "bundledlib.py": note.format("bundled package"),
+        },
+        {"./widget": "widget"},
+        name="locked",
+        shared=[ManifestShared("bundledlib", "1.0.0", "bundled"), ManifestShared("mf_lock_installed", "1.0.0", "installed")],
+    )
+
+    def fetch(url, init, remote_info, context):
+        held.note(f"fetch {context['resource_type']}")
+
+    server, base = serve_in_thread(tmp_path)
+    try:
+        host = create_instance(
+            {
+                "name": "host",
+                "remotes": [Remote("locked", base + "locked/mf-manifest.json")],
+                "plugins": [{"name": "fetch-recorder", "fetch": fetch}],
+            }
+        )
+        host.load_remote("locked/widget").later()
+    finally:
+        server.shutdown()
+        server.server_close()
+        sys.modules.pop("mf_lock_installed", None)
+
+    assert held.seen == dict.fromkeys(
+        ["fetch manifest", "fetch module", "module", "bundled package", "installed package", "lazy module"], False
+    )
 
 
 def test_a_slow_getter_does_not_block_an_unrelated_share():

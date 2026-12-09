@@ -23,7 +23,7 @@ import pytest
 from module_federation import LoadShareExtraOptions, ModuleFederation, Remote, Shared, create_instance
 from module_federation.container import ContainerScope, Manifest, ManifestRemote, ManifestShared, OwnedModule
 from module_federation.server import serve_in_thread
-from support import StaticContainer, spawn
+from support import StaticContainer, spawn, write_import_fixture
 
 try:
     compile("lazy import json", "<probe>", "exec")
@@ -314,23 +314,6 @@ def test_additional_scope_initialization_dispatches_to_a_remote_with_an_array_sc
 
     host.load_remote("parent/slow")
     assert set(host.share_scope_map["extra"]["mathutil"]) == {"1.0.0", "2.0.0"}
-
-
-def write_import_fixture(root, files, exposes, *, name, remotes=(), shared=()):
-    modules = {}
-    root.mkdir()
-    for file, source in files.items():
-        path = root / file
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(source)
-        module = file.removesuffix(".py").replace("/", ".")
-        package = module.endswith(".__init__")
-        module = module.removesuffix(".__init__")
-        modules[module] = OwnedModule(module, file, package)
-    manifest = Manifest(name, name, "1.0.0", "version-first", "default", exposes, list(shared), list(remotes), modules)
-    path = root / "mf-manifest.json"
-    path.write_text(json.dumps(manifest.to_json()))
-    return path
 
 
 def test_dotted_remote_import_walks_unexposed_parents(tmp_path):
