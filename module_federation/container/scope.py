@@ -29,6 +29,7 @@ import re
 import sys
 from collections.abc import Callable
 from importlib.machinery import ModuleSpec
+from itertools import count
 from types import ModuleType
 from typing import Any
 
@@ -39,7 +40,7 @@ from .manifest import OwnedModule
 ROOT = "__mf__"
 
 _scopes: dict[str, ContainerScope] = {}
-_issued: set[str] = set()
+_prefix_serial = count(1)
 
 
 class _Require(importlib.abc.Loader):
@@ -79,15 +80,10 @@ def _install_root() -> None:
 
 
 def _allocate_prefix(name: str) -> str:
-    ident = re.sub(r"\W", "_", name) or "container"
+    ident = re.sub(r"\W", "_", name, flags=re.ASCII) or "container"
     if ident[0].isdigit():
         ident = f"_{ident}"
-    candidate, n = ident, 0
-    while candidate in _issued:
-        n += 1
-        candidate = f"{ident}_{n}"
-    _issued.add(candidate)
-    return f"{ROOT}.{candidate}"
+    return f"{ROOT}.{ident}_{next(_prefix_serial)}"
 
 
 class RemoteNamespace(ModuleType):
@@ -118,7 +114,6 @@ class ContainerScope:
         shared_names: set[str],
         consume: Callable[[str], ModuleType],
     ) -> None:
-        _install_root()
         self.prefix = _allocate_prefix(name)
         self.owned = owned
         self.instance = instance
@@ -127,15 +122,18 @@ class ContainerScope:
         self._consume = consume
         self.modules: dict[str, ModuleType] = {}
         self._released = False
+        self._source_lines: dict[str, tuple[int, None, list[str], str]] = {}
         self._remote_namespaces: dict[str, RemoteNamespace] = {}
         self.builtins = dict(vars(builtins))
         self.builtins["__import__"] = self._import
         self.root = ModuleType(self.prefix)
         self.root.__path__ = []
         self.root.__package__ = self.prefix
-        sys.modules[self.prefix] = self.root
-        setattr(sys.modules[ROOT], self.prefix.rpartition(".")[2], self.root)
-        _scopes[self.prefix] = self
+        with federation_lock:
+            _install_root()
+            sys.modules[self.prefix] = self.root
+            setattr(sys.modules[ROOT], self.prefix.rpartition(".")[2], self.root)
+            _scopes[self.prefix] = self
 
     def require(self, local: str) -> ModuleType:
         """Executes an owned module once (the ``__webpack_require__(id)`` of this container)."""
@@ -168,7 +166,8 @@ class ContainerScope:
             sys.modules[fullname] = module
             try:
                 if origin is not None:
-                    linecache.cache[origin] = (len(source), None, source.splitlines(True), origin)
+                    lines = len(source), None, source.splitlines(True), origin
+                    self._source_lines[origin] = linecache.cache[origin] = lines
                     exec(compile(source, origin, "exec", dont_inherit=True), module.__dict__)  # noqa: S102 - remote code runs with full trust, as in JS MF
             except BaseException:
                 del self.modules[local]
@@ -187,8 +186,20 @@ class ContainerScope:
             name = self.prefix.rpartition(".")[2]
             if root is not None and vars(root).get(name) is self.root:
                 delattr(root, name)
-            for name in [n for n in sys.modules if n == self.prefix or n.startswith(self.prefix + ".")]:
-                del sys.modules[name]
+            for name in list(sys.modules):
+                if name == self.prefix or name.startswith(self.prefix + "."):
+                    sys.modules.pop(name, None)
+            for origin, lines in self._source_lines.items():
+                if linecache.cache.get(origin) is lines:
+                    replacement = next(
+                        (scope._source_lines[origin] for scope in _scopes.values() if origin in scope._source_lines),
+                        None,
+                    )
+                    if replacement is None:
+                        linecache.cache.pop(origin, None)
+                    else:
+                        linecache.cache[origin] = replacement
+            self._source_lines.clear()
 
     def _check_live(self) -> None:
         if self._released:
