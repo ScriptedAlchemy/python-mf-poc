@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from zipfile import BadZipFile, ZipFile
 
 from ..runtime.errors import RUNTIME_003, RUNTIME_008, RUNTIME_013, RUNTIME_016, coded_error
+from ..runtime.payloads import FetchOptions
 from .manifest import Manifest
 
 if TYPE_CHECKING:
@@ -52,7 +53,7 @@ def _fetch(
 ) -> bytes:
     http = is_url(location)
     if http:
-        init = {"method": "GET", "headers": {}}
+        init: FetchOptions = {"method": "GET", "headers": {}}
         resource_context = {**(context or {}), "url": location, "resource_type": resource_type}
         answered = origin.loader_hook.lifecycle.fetch.emit(location, init, remote_info, resource_context)
         if answered is not None and answered is not False:
