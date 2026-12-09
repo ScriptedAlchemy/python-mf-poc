@@ -42,7 +42,7 @@ def fetch_text(
         with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:  # noqa: S310 - remote code is trusted, as in JS MF
             return response.read().decode("utf-8")
     except (urllib.error.URLError, OSError, ValueError) as exc:
-        coded_error(code, args, f"{type(exc).__name__}: {exc}")
+        coded_error(code, args, f"{type(exc).__name__}: {exc}", retry_entry=resource_type == "manifest")
 
 
 class Source:

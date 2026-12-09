@@ -44,11 +44,12 @@ logger = logging.getLogger("module_federation")
 
 
 class FederationError(Exception):
-    """Every runtime failure. ``code`` is the upstream RUNTIME-0xx code, or None."""
+    """A federation diagnostic with an optional upstream RUNTIME-0xx code."""
 
-    def __init__(self, message: str, code: str | None = None) -> None:
+    def __init__(self, message: str, code: str | None = None, *, retry_entry: bool = False) -> None:
         super().__init__(message)
         self.code = code
+        self.retry_entry = retry_entry
 
 
 def _docs_url(code: str) -> str:
@@ -78,8 +79,10 @@ def error(msg: str | BaseException) -> NoReturn:
     raise FederationError(f"{LOG_CATEGORY}: {msg}")
 
 
-def coded_error(code: str, args: dict[str, Any] | None = None, original: str | None = None) -> NoReturn:
-    raise FederationError(f"{LOG_CATEGORY}: {short_error_msg(code, args, original)}", code)
+def coded_error(
+    code: str, args: dict[str, Any] | None = None, original: str | None = None, *, retry_entry: bool = False
+) -> NoReturn:
+    raise FederationError(f"{LOG_CATEGORY}: {short_error_msg(code, args, original)}", code, retry_entry=retry_entry)
 
 
 def assert_(condition: Any, msg: str) -> None:

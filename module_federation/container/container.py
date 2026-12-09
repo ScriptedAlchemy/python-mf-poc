@@ -210,7 +210,7 @@ def load_container(
         try:
             text = Path(location.removeprefix("file://")).read_text(encoding="utf-8")
         except OSError as exc:
-            coded_error(RUNTIME_003, args, f"{type(exc).__name__}: {exc}")
+            coded_error(RUNTIME_003, args, f"{type(exc).__name__}: {exc}", retry_entry=True)
     try:
         data = json.loads(text)
     except ValueError as exc:
@@ -221,10 +221,15 @@ def load_container(
 def manifest_plugin() -> dict[str, Any]:
     """The runtime plugin that loads ``type="manifest"`` remotes as Python containers."""
 
+    def before_register_remote(args: dict[str, Any]) -> None:
+        remote: Remote = args["remote"]
+        if not remote.type:
+            remote.type = "manifest"
+
     def load_entry(args: dict[str, Any]) -> Container | None:
         info: RemoteInfo = args["remote_info"]
         if info.type != "manifest" or not isinstance(info.entry, str):
             return None
         return load_container(info.entry, args["origin"], info, args.get("resource_context"))
 
-    return {"name": MANIFEST_PLUGIN_NAME, "load_entry": load_entry}
+    return {"name": MANIFEST_PLUGIN_NAME, "before_register_remote": before_register_remote, "load_entry": load_entry}

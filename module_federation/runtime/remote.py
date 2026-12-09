@@ -11,7 +11,6 @@ from .hooks import PluginSystem, SeriesHook, SyncWaterfallHook
 from .module import Module, get_remote_entry_unique_key, get_remote_info
 from .share_utils import remove_shared_version
 from .types import (
-    DEFAULT_REMOTE_TYPE,
     DEFAULT_SCOPE,
     CallFrom,
     Options,
@@ -290,8 +289,6 @@ class RemoteHandler:
                 )
             if js_falsy(remote.share_scope):
                 remote.share_scope = DEFAULT_SCOPE
-            if js_falsy(remote.type):
-                remote.type = DEFAULT_REMOTE_TYPE
 
         lifecycle = self.hooks.lifecycle
         lifecycle.before_register_remote.emit({"remote": remote, "origin": host})

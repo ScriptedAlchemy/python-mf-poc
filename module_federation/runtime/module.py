@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any
 from .errors import (
     RUNTIME_001,
     RUNTIME_002,
-    RUNTIME_003,
     RUNTIME_008,
     RUNTIME_014,
     RUNTIME_015,
@@ -19,7 +18,6 @@ from .errors import (
 )
 from .global_state import GLOBAL_LOADING, federation_lock
 from .types import (
-    DEFAULT_REMOTE_TYPE,
     DEFAULT_SCOPE,
     InitScope,
     Loading,
@@ -48,7 +46,7 @@ def get_remote_info(remote: Remote) -> RemoteInfo:
     return RemoteInfo(
         name=remote.name,
         entry=remote.entry if remote.entry is not None else "",
-        type=remote.type or DEFAULT_REMOTE_TYPE,
+        type=remote.type,
         share_scope=DEFAULT_SCOPE if js_falsy(remote.share_scope) else remote.share_scope,
         alias=remote.alias,
         version=remote.version,
@@ -109,9 +107,7 @@ def _load_entry(origin: ModuleFederation, remote_info: RemoteInfo, resource_cont
         )
         return res
     except Exception as load_error:
-        # JS retries script load errors (RUNTIME-008). A Python entry's network
-        # failures are manifest (RUNTIME-003) or source (RUNTIME-008) fetches.
-        is_load_error = isinstance(load_error, FederationError) and load_error.code in (RUNTIME_003, RUNTIME_008)
+        is_load_error = isinstance(load_error, FederationError) and (load_error.retry_entry or load_error.code == RUNTIME_008)
         if is_load_error and not in_error_handling:
             recovered = loader_hook.load_entry_error.emit(
                 {

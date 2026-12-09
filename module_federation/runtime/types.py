@@ -11,11 +11,10 @@ from dataclasses import dataclass, field, fields
 from typing import Any, Literal, Protocol, Union
 
 DEFAULT_SCOPE = "default"
-DEFAULT_REMOTE_TYPE = "manifest"
 
 ShareStrategy = Literal["version-first", "loaded-first"]
 CallFrom = Literal["build", "runtime"]
-RemoteEntryType = Literal["manifest", "module"]
+RemoteEntryType = str
 
 Factory = Callable[[], Any]
 SharedGetter = Callable[[], Factory]
@@ -103,8 +102,7 @@ ShareInfos = dict[str, list[Shared]]
 
 @dataclass(eq=False)
 class Remote:
-    """A configured remote. ``entry`` is a manifest URL or path, or for
-    ``type="module"`` an object exporting ``init``/``get`` or a ``pkg.mod:attr`` string."""
+    """A configured remote with an entry interpreted by its loader."""
 
     name: str
     entry: Any = ""
@@ -118,7 +116,7 @@ class Remote:
 class RemoteInfo:
     name: str
     entry: Any
-    type: RemoteEntryType
+    type: RemoteEntryType | None
     share_scope: str | list[str]
     alias: str | None = None
     version: str | None = None
@@ -144,7 +142,7 @@ class RemoteEntryExports(Protocol):
     """What a remote entry provides (JS ``RemoteEntryExports``).
 
     Optional members a Python entry may also define: ``exposes`` (names listed in
-    RUNTIME-014) and ``dispose()`` (called when the remote is removed).
+    RUNTIME-014) and ``dispose()`` (called after the final release).
     """
 
     def init(
