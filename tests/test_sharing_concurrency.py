@@ -8,6 +8,7 @@ acquisition; the observable contract is the same: one getter call, one factory
 
 import threading
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -199,7 +200,8 @@ def test_share_config_dataclass_is_accepted():
     ("init_options", "register_shared"),
     ("register_shared", "register_shared"),
 ])
-def test_overlapping_option_updates_keep_both_shared_packages(left, right):
+@pytest.mark.parametrize("replace_options", [False, True])
+def test_overlapping_option_updates_keep_both_shared_packages(left, right, replace_options):
     from module_federation.runtime.global_state import federation_lock
 
     overlap = threading.Barrier(2)
@@ -208,9 +210,14 @@ def test_overlapping_option_updates_keep_both_shared_packages(left, right):
         assert not federation_lock._is_owned()
         overlap.wait(5)
 
+    def before_init(args):
+        if replace_options:
+            return {**args, "options": replace(args["options"], shared=dict(args["options"].shared))}
+        return None
+
     instance = ModuleFederation({
         "name": "host",
-        "plugins": [{"name": "overlap", "after_register_share": after_register_share}],
+        "plugins": [{"name": "overlap", "before_init": before_init, "after_register_share": after_register_share}],
     })
 
     def update(method, package):

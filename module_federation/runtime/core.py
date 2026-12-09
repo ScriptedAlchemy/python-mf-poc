@@ -119,7 +119,8 @@ class ModuleFederation:
         preview = format_share_configs(user_options)
         with federation_lock:
             global_options = self.options
-            share_info = merge_share_infos(global_options.shared, preview)
+            original_shared = global_options.shared
+            share_info = merge_share_infos(original_shared, preview)
         res = self.hooks.lifecycle.before_init.emit(
             {"origin": self, "user_options": user_options, "options": global_options, "share_info": share_info}
         )
@@ -132,6 +133,10 @@ class ModuleFederation:
         with federation_lock:
             current = self.options
             base = current if global_res is global_options else global_res
+            shared = base.shared
+            if shared is not current.shared:
+                concurrent = {name: infos for name, infos in current.shared.items() if name not in original_shared}
+                shared = merge_share_infos(shared, concurrent)
             plugins = list(base.plugins)
             for plugin in user_res.plugins or []:
                 if not any(p is plugin for p in plugins):
@@ -141,7 +146,7 @@ class ModuleFederation:
                 id=user_res.id or current.id,
                 version=user_options.version if user_options.version is not None else current.version,
                 remotes=base.remotes,
-                shared=merge_share_infos(base.shared, additions),
+                shared=merge_share_infos(shared, additions),
                 plugins=plugins,
                 share_strategy=user_options.share_strategy or current.share_strategy,
             )
