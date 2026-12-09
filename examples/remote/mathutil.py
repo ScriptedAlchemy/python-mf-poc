@@ -1,4 +1,4 @@
-"""Remote mathutil 1.0.0 — shared candidate (should lose to host 1.1.0 singleton)."""
+"""Shared mathutil 1.0.0 (remote candidate)."""
 
 INSTANCE_ID = "mathutil-remote-1.0.0"
 _counter = 0

@@ -1,4 +1,4 @@
-"""Host mathutil 1.1.0 — shared provider (compatible with ^1.0.0)."""
+"""Host mathutil 1.1.0 — shared provider."""
 
 INSTANCE_ID = "mathutil-host-1.1.0"
 _counter = 0

@@ -8,7 +8,7 @@ import logging
 import threading
 from pathlib import Path
 
-log = logging.getLogger("python_mf.remote_server")
+log = logging.getLogger("module_federation.remote_server")
 
 
 def _handler_for(root: Path):

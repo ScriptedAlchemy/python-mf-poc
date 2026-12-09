@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "module-federation"
+version = "0.2.0"
+description = "Module Federation container protocol (init/get + shared scope) for Python"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "python-mf-poc" }]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[project.scripts]
+federation = "module_federation.cli:main"
+
+[project.entry-points."module_federation.remotes"]
+# Library itself declares no remotes. Host apps add their own after install.
+
+[tool.setuptools.packages.find]
+include = ["module_federation*"]
+exclude = ["tests*", "examples*", "docs*"]

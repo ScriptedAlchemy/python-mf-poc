@@ -1,4 +1,4 @@
-"""Host theme — non-shared; proves per-container name shadowing."""
+"""Host-local theme (not federated)."""
 
 
 def label():

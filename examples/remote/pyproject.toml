@@ -1,0 +1,20 @@
+[project]
+name = "mf-remote-app"
+version = "1.0.0"
+description = "Example federation remote (plain Python modules only)"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.federation]
+name = "remote_app"
+version = "1.0.0"
+
+[tool.federation.exposes]
+"remote.widget" = "widget"
+
+[tool.federation.shared.mathutil]
+version = "1.0.0"
+requiredVersion = "^1.0.0"
+singleton = true
+eager = false
+module = "mathutil"
