@@ -9,6 +9,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from typing import Any
 
+from module_federation.build import _write_archive
 from module_federation.container import Manifest, OwnedModule
 from module_federation.runtime.core import ModuleFederation
 
@@ -105,16 +106,14 @@ def in_threads(*fns: Callable[[], Any], timeout: float = 10) -> list[tuple[str, 
 def write_import_fixture(root, files, exposes, *, name, remotes=(), shared=()):
     """Writes a built container to ``root`` and returns the path of its manifest."""
     modules = {}
-    root.mkdir(parents=True)
-    for file, source in files.items():
-        path = root / file
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(source)
+    root.mkdir(parents=True, exist_ok=True)
+    for file in files:
         module = file.removesuffix(".py").replace("/", ".")
         package = module.endswith(".__init__")
         module = module.removesuffix(".__init__")
         modules[module] = OwnedModule(module, file, package)
-    manifest = Manifest(name, name, "1.0.0", "version-first", "default", exposes, list(shared), list(remotes), modules)
+    archive = _write_archive(root, name, {file: source.encode("utf-8") for file, source in files.items()})
+    manifest = Manifest(name, name, "1.0.0", "version-first", "default", exposes, list(shared), list(remotes), archive, modules)
     path = root / "mf-manifest.json"
     path.write_text(json.dumps(manifest.to_json()))
     return path

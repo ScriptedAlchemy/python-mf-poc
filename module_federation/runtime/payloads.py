@@ -40,10 +40,13 @@ class InitContainerPayload(BeforeInitContainerPayload):
     remote_entry_exports: RemoteEntryExports
 
 
+ResourceType = Literal["remote_entry", "manifest", "archive"]
+
+
 class ResourceContext(TypedDict):
     initiator: NotRequired[Literal["load_remote", "preload_remote", "load_share"]]
     id: NotRequired[str]
-    resource_type: Literal["remote_entry", "manifest", "module"]
+    resource_type: ResourceType
     url: str
     expose: NotRequired[str | None]
 

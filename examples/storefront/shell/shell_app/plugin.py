@@ -9,7 +9,7 @@ from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 
 from module_federation import FederationRuntimePlugin
-from module_federation.runtime.payloads import ErrorLoadRemotePayload, FetchPayload
+from module_federation.runtime.payloads import ErrorLoadRemotePayload, FetchPayload, ResourceType
 
 UNREACHABLE = {"RUNTIME-003", "RUNTIME-008"}
 
@@ -31,7 +31,7 @@ class StorefrontPlugin(FederationRuntimePlugin):
     name = "storefront-shell"
 
     def __init__(self) -> None:
-        self.fetched: list[tuple[str, str]] = []
+        self.fetched: list[tuple[str, ResourceType]] = []
         self.degraded: dict[str, str] = {}
 
     def fetch(self, args: FetchPayload) -> None:

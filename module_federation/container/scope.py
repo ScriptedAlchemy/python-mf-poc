@@ -50,7 +50,7 @@ _prefix_serial = count(1)
 
 
 class _Loader(importlib.abc.Loader):
-    """Fetches an owned module's source and runs it with the container's ``__import__``."""
+    """Reads an owned module's source and runs it with the container's ``__import__``."""
 
     def __init__(self, scope: ContainerScope, record: OwnedModule) -> None:
         self.scope, self.record = scope, record

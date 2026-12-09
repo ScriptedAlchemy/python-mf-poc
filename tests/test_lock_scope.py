@@ -94,7 +94,7 @@ def test_no_callout_runs_while_the_federation_lock_is_held():
     assert [label for label, was_held in held.seen.items() if was_held] == []
 
 
-def test_fetches_container_modules_and_shared_packages_run_outside_the_federation_lock(tmp_path, monkeypatch):
+def test_fetches_and_container_modules_and_shared_packages_run_outside_the_federation_lock(tmp_path, monkeypatch):
     held = Held()
     probe = types.ModuleType("mf_lock_probe")
     probe.note = held.note
@@ -134,7 +134,7 @@ def test_fetches_container_modules_and_shared_packages_run_outside_the_federatio
         sys.modules.pop("mf_lock_installed", None)
 
     assert held.seen == dict.fromkeys(
-        ["fetch manifest", "fetch module", "module", "bundled package", "installed package", "lazy module"], False
+        ["fetch manifest", "fetch archive", "module", "bundled package", "installed package", "lazy module"], False
     )
 
 

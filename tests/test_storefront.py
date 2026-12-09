@@ -155,3 +155,16 @@ def test_a_strict_version_conflict_raises_the_runtime_error(storefront):
     assert message.endswith(
         "of shared singleton module pydantic does not satisfy the requirement of reviews which needs ^1.10.0)"
     )
+
+
+def test_shell_plugin_records_the_manifest_and_archive_for_each_remote(storefront):
+    app, _, stack = storefront
+    for remote in ("catalog", "checkout"):
+        manifest_url = stack.urls[remote]
+        base = manifest_url.removesuffix("mf-manifest.json")
+        (manifest, manifest_type), (archive, archive_type) = [
+            (url, kind) for url, kind in app.state.plugin.fetched if url.startswith(base)
+        ]
+        assert (manifest, manifest_type) == (manifest_url, "manifest")
+        assert archive.startswith(base + remote + ".") and archive.endswith(".zip")
+        assert archive_type == "archive"

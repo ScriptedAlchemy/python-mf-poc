@@ -1,4 +1,4 @@
-"""Retry HTTP manifest and Python source fetches."""
+"""Retry HTTP manifest and source archive fetches."""
 
 from __future__ import annotations
 
@@ -8,13 +8,13 @@ from copy import copy
 from dataclasses import replace
 from http.client import HTTPException
 from time import sleep
-from typing import TYPE_CHECKING, Literal, TypedDict
+from typing import TYPE_CHECKING, TypedDict
 from urllib.error import HTTPError
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from ..runtime.errors import RUNTIME_003, RUNTIME_008, coded_error
-from ..runtime.payloads import FetchPayload, LoadEntryErrorPayload
+from ..runtime.payloads import FetchPayload, LoadEntryErrorPayload, ResourceType
 from ..runtime.plugin import FederationRuntimePlugin
 from ..runtime.types import RemoteEntryExports
 
@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     from ..runtime.core import ModuleFederation
 
 logger = logging.getLogger(__name__)
-ResourceType = Literal["manifest", "module", "remote_entry"]
 
 
 class RetryAttempt(TypedDict):
@@ -118,10 +117,10 @@ class _Retry(FederationRuntimePlugin):
             )
         return original._replace(scheme=target.scheme, netloc=target.netloc, query=query).geturl()
 
-    def fetch(self, args: FetchPayload) -> str | None:
+    def fetch(self, args: FetchPayload) -> bytes | None:
         context = args["resource_context"]
         resource_type = context["resource_type"]
-        if resource_type not in ("manifest", "module"):
+        if resource_type not in ("manifest", "archive"):
             return None
         domains = self._manifest_domains if resource_type == "manifest" else self._domains
         url = original_url = args["url"]
@@ -136,7 +135,7 @@ class _Retry(FederationRuntimePlugin):
                 self._delay(times)
             try:
                 with urlopen(Request(url, headers=headers, method=method), timeout=timeout) as response:
-                    text = response.read().decode("utf-8")
+                    data = response.read()
             except (HTTPException, OSError, ValueError) as exc:
                 if isinstance(exc, HTTPError):
                     exc.close()
@@ -145,7 +144,7 @@ class _Retry(FederationRuntimePlugin):
             else:
                 if times:
                     self._notify(self._on_success, times, domains, url, resource_type)
-                return text
+                return data
 
         self._notify(self._on_error, self._retry_times, domains, url, resource_type)
         remote = args["remote_info"]

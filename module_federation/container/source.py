@@ -1,20 +1,24 @@
-"""Where a container's files come from: an HTTP base URL or a directory.
-
-HTTP reads go through the loading instance's ``fetch`` hook, so a plugin can
-rewrite, authenticate or serve them; when no plugin answers, urllib fetches.
-"""
+"""Read and verify a manifest and its source archive without running remote code."""
 
 from __future__ import annotations
 
+import json
 import urllib.error
 import urllib.parse
 import urllib.request
+from hashlib import sha256
+from http.client import HTTPException
+from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
+from zipfile import BadZipFile, ZipFile
 
-from ..runtime.core import ModuleFederation
-from ..runtime.errors import coded_error
-from ..runtime.types import RemoteInfo
+from ..runtime.errors import RUNTIME_003, RUNTIME_008, RUNTIME_013, RUNTIME_016, coded_error
+from .manifest import Manifest
+
+if TYPE_CHECKING:
+    from ..runtime.core import ModuleFederation
+    from ..runtime.types import RemoteInfo
 
 TIMEOUT_SECONDS = 10.0
 
@@ -23,70 +27,99 @@ def is_url(location: str) -> bool:
     return urllib.parse.urlparse(location).scheme in ("http", "https")
 
 
-def fetch_text(
-    url: str,
+def _file_path(location: str) -> Path:
+    if location.startswith("file://"):
+        parts = urllib.parse.urlsplit(location)
+        path = f"//{parts.netloc}{parts.path}" if parts.netloc and parts.netloc != "localhost" else parts.path
+        return Path(urllib.request.url2pathname(path))
+    return Path(location)
+
+
+def resolve_entry(location: str, entry: str) -> str:
+    if is_url(entry) or entry.startswith("file://"):
+        return entry
+    if is_url(location):
+        return urllib.parse.urljoin(location, entry)
+    return str((_file_path(location).resolve().parent / entry).resolve())
+
+
+def _fetch(
+    location: str,
     origin: ModuleFederation,
     remote_info: RemoteInfo | None,
-    code: str,
-    args: dict[str, Any],
-    resource_type: str,
-    context: dict[str, Any] | None = None,
-) -> str:
-    init: dict[str, Any] = {"method": "GET", "headers": {}}
-    resource_context = {**(context or {}), "url": url, "resource_type": resource_type}
-    answered = origin.loader_hook.lifecycle.fetch.emit(url, init, remote_info, resource_context)
-    if answered is not None and answered is not False:
-        return answered.decode("utf-8") if isinstance(answered, bytes) else str(answered)
-    request = urllib.request.Request(url, headers=init["headers"], method=init["method"])
+    resource_type: Literal["manifest", "archive"],
+    context: dict[str, Any] | None,
+) -> bytes:
+    http = is_url(location)
+    if http:
+        init = {"method": "GET", "headers": {}}
+        resource_context = {**(context or {}), "url": location, "resource_type": resource_type}
+        answered = origin.loader_hook.lifecycle.fetch.emit(location, init, remote_info, resource_context)
+        if answered is not None and answered is not False:
+            if isinstance(answered, str) and resource_type == "manifest":
+                return answered.encode("utf-8")
+            if isinstance(answered, bytes):
+                return answered
+            raise TypeError(f"A fetch hook must return bytes for {resource_type} at {location}")
     try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:  # noqa: S310 - remote code is trusted, as in JS MF
-            return response.read().decode("utf-8")
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        coded_error(code, args, f"{type(exc).__name__}: {exc}", retry_entry=resource_type == "manifest")
+        if not http:
+            return _file_path(location).read_bytes()
+        request = urllib.request.Request(location, headers=init["headers"], method=init["method"])
+        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+            return response.read()
+    except (HTTPException, OSError, ValueError) as exc:
+        if isinstance(exc, urllib.error.HTTPError):
+            exc.close()
+        detail = f"{type(exc).__name__}: {exc}"
+        remote = remote_info.name if remote_info else None
+        if resource_type == "manifest":
+            coded_error(
+                RUNTIME_003, {"manifestUrl": location, "moduleName": remote, "hostName": origin.name},
+                detail, retry_entry=True,
+            )
+        coded_error(RUNTIME_008, {"remoteName": remote, "resourceUrl": location}, detail)
 
 
-class Source:
-    """Reads files relative to a container's manifest location."""
+class ArchivedSources:
+    def __init__(self, location: str, archive: ZipFile) -> None:
+        self.location = location
+        self.archive = archive
 
-    def __init__(
-        self,
-        base: str,
-        origin: ModuleFederation | None = None,
-        remote_info: RemoteInfo | None = None,
-        context: dict[str, Any] | None = None,
-    ) -> None:
-        self.base = base
-        self.origin = origin
-        self.remote_info = remote_info
-        self.context = context
-
-    @classmethod
-    def for_manifest(
-        cls, location: str, origin: ModuleFederation, remote_info: RemoteInfo | None, context: dict[str, Any] | None = None
-    ) -> Source:
-        if is_url(location):
-            return cls(urllib.parse.urljoin(location, "."), origin, remote_info, context)
-        path = Path(location.removeprefix("file://")).resolve()
-        return cls(str(path.parent), origin, remote_info, context)
-
-    def read(self, relative: str, code: str) -> tuple[str, str]:
-        """Returns ``(text, origin)``; ``origin`` names the file in tracebacks."""
-        if is_url(self.base):
-            url = urllib.parse.urljoin(self.base, urllib.parse.quote(relative))
-            assert self.origin is not None
-            name = self.remote_info.name if self.remote_info else ""
-            args = {"remoteName": name, "resourceUrl": url}
-            return fetch_text(url, self.origin, self.remote_info, code, args, "module", self.context), url
-        path = Path(self.base) / relative
+    def read(self, member: str) -> tuple[str, str]:
+        origin = f"{self.location}/{member}"
         try:
-            return path.read_text(encoding="utf-8"), str(path)
-        except OSError as exc:
-            name = self.remote_info.name if self.remote_info else ""
-            coded_error(code, {"remoteName": name, "resourceUrl": str(path)}, f"{type(exc).__name__}: {exc}")
+            return self.archive.read(member).decode("utf-8"), origin
+        except (BadZipFile, NotImplementedError, RuntimeError, UnicodeError) as exc:
+            coded_error(RUNTIME_008, {"resourceUrl": origin}, f"{type(exc).__name__}: {exc}")
 
-    def resolve_entry(self, entry: str) -> str:
-        if is_url(entry) or entry.startswith("file://"):
-            return entry
-        if is_url(self.base):
-            return urllib.parse.urljoin(self.base, entry)
-        return str((Path(self.base) / entry).resolve())
+
+def load_sources(
+    location: str,
+    origin: ModuleFederation,
+    remote_info: RemoteInfo | None = None,
+    context: dict[str, Any] | None = None,
+) -> tuple[Manifest, ArchivedSources]:
+    raw = _fetch(location, origin, remote_info, "manifest", context)
+    try:
+        manifest = Manifest.parse(json.loads(raw), location)
+    except ValueError as exc:
+        coded_error(RUNTIME_013, {"manifestUrl": location}, f"{type(exc).__name__}: {exc}")
+    file = manifest.archive.file
+    archive_url = resolve_entry(location, urllib.parse.quote(file) if is_url(location) else file)
+    contents = _fetch(archive_url, origin, remote_info, "archive", context)
+    digest = sha256(contents).hexdigest()
+    if digest != manifest.archive.sha256:
+        coded_error(RUNTIME_016, {"archiveUrl": archive_url, "expectedDigest": manifest.archive.sha256, "actualDigest": digest})
+    if len(contents) != manifest.archive.size:
+        coded_error(RUNTIME_016, {"archiveUrl": archive_url, "expectedSize": manifest.archive.size, "actualSize": len(contents)})
+    try:
+        archive = ZipFile(BytesIO(contents))
+    except BadZipFile as exc:
+        coded_error(RUNTIME_008, {"resourceUrl": archive_url}, str(exc))
+    members = archive.namelist()
+    files = set(members)
+    missing = sorted({m.file for m in manifest.modules.values() if m.file is not None} - files)
+    if missing or len(members) != len(files):
+        archive.close()
+        coded_error(RUNTIME_008, {"resourceUrl": archive_url}, f"Missing archive members: {missing!r}" if missing else "Duplicate archive members")
+    return manifest, ArchivedSources(archive_url, archive)

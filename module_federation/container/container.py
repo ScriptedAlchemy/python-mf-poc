@@ -9,14 +9,12 @@ package from container code is a port of ``consumes.ts``.
 from __future__ import annotations
 
 import importlib
-import json
-from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 from ..config import installed_version, semver_from_pep440
 from ..runtime.core import ModuleFederation
-from ..runtime.errors import RUNTIME_003, RUNTIME_008, RUNTIME_012, RUNTIME_013, coded_error
+from ..runtime.errors import RUNTIME_012, coded_error
 from ..runtime.global_state import federation_lock, set_global_federation_instance
 from ..runtime.share_utils import array_options
 from ..runtime.types import (
@@ -35,16 +33,15 @@ from ..runtime.types import (
 )
 from .manifest import Manifest, ManifestShared, initialize_container_options
 from .scope import ContainerScope, is_initializing
-from .source import Source, fetch_text, is_url
+from .source import ArchivedSources, load_sources, resolve_entry
 
 MANIFEST_PLUGIN_NAME = "python-manifest-loader"
 
 
 class Container:
-    def __init__(self, manifest: Manifest, source: Source) -> None:
+    def __init__(self, manifest: Manifest, source: ArchivedSources, location: str) -> None:
         self.manifest = manifest
         self.name = manifest.name
-        self.source = source
         self._consumes = {s.name: s for s in manifest.shared}
         self._consumed: dict[str, ModuleType] = {}
         self._init_tokens: dict[str, InitToken] = {}
@@ -63,7 +60,7 @@ class Container:
             id=f"{manifest.name}@{manifest.version}",
             version=manifest.version,
             remotes=[
-                Remote(name=r.name, alias=r.alias, entry=source.resolve_entry(r.entry), share_scope=r.share_scope)
+                Remote(name=r.name, alias=r.alias, entry=resolve_entry(location, r.entry), share_scope=r.share_scope)
                 for r in manifest.remotes
             ],
             shared=provided,
@@ -74,7 +71,7 @@ class Container:
         self.scope = ContainerScope(
             manifest.name,
             manifest.modules,
-            lambda file: source.read(file, RUNTIME_008),
+            source.read,
             self.instance,
             self._consumes,
             self._consume,
@@ -201,20 +198,9 @@ def load_container(
     remote_info: RemoteInfo | None = None,
     resource_context: dict[str, Any] | None = None,
 ) -> Container:
-    """Fetches an mf-manifest.json (URL or path) through ``origin``'s fetch hook and builds its container."""
-    args = {"manifestUrl": location, "moduleName": remote_info.name if remote_info else None, "hostName": origin.name}
-    if is_url(location):
-        text = fetch_text(location, origin, remote_info, RUNTIME_003, args, "manifest", resource_context)
-    else:
-        try:
-            text = Path(location.removeprefix("file://")).read_text(encoding="utf-8")
-        except OSError as exc:
-            coded_error(RUNTIME_003, args, f"{type(exc).__name__}: {exc}", retry_entry=True)
-    try:
-        data = json.loads(text)
-    except ValueError as exc:
-        coded_error(RUNTIME_013, {"manifestUrl": location}, f"{type(exc).__name__}: {exc}")
-    return Container(Manifest.parse(data, location), Source.for_manifest(location, origin, remote_info, resource_context))
+    """Load a verified manifest and archive from a URL or path."""
+    manifest, source = load_sources(location, origin, remote_info, resource_context)
+    return Container(manifest, source, location)
 
 
 def manifest_plugin() -> dict[str, Any]:
