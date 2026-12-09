@@ -109,8 +109,8 @@ A repeated `import x` inside remote code does not go through `importlib` again. 
 
 Inside a container, the top-level name of an absolute import resolves in this order:
 
-1. A remote name or alias on the container's instance: `import catalog.pricing` and `from catalog import pricing` both call `load_remote("catalog/pricing")`.
-2. A package in the container's shared config: consume-shared through `load_share`. A submodule import uses `importlib.import_module(f"{top.__name__}.{rest}")`, which works for an installed provider and for another container's bundled copy.
+1. A remote name or alias on the container's instance. `import catalog.pricing` and `from catalog import pricing` both call `load_remote("catalog/pricing")`.
+2. A package in the container's shared config. The container consumes it through `load_share`. A submodule import uses `importlib.import_module(f"{top.__name__}.{rest}")`, which works for an installed provider and for another container's bundled copy.
 3. A module the container owns, listed in the manifest's `python.modules`.
 4. Otherwise, the real import system.
 
@@ -133,7 +133,7 @@ A container consumes the way `consumes.ts` does. It asks the share scope with it
 ## Limitations
 
 - A thread that waits for a `Loading` is not visible to Python's import-lock deadlock detection, and a thread that waits for an import lock is not visible to the `Loading` wait-for graph. A cycle that mixes the two hangs. It needs a getter, an entry loader, or a hook that imports module M while another thread, in the middle of executing M, waits for that same acquisition. Container getters do not import, so only a user getter or plugin can build the cycle.
-- Two threads that import two container modules which import each other get Python's usual answer for that deadlock: one thread receives a module that is still executing. The same applies to two remotes that import each other while their modules execute.
+- Two threads that import two container modules which import each other get Python's usual answer for that deadlock. One thread receives a module that is still executing. The same applies to two remotes that import each other while their modules execute.
 - `init_options` and `register_shared` do not merge atomically. Each bookkeeping step is atomic, but the hooks between the steps run with the lock released. Two threads that add different shared packages to the same instance at the same moment can leave one package out of `options.shared`. Both packages still reach the share scope.
 - A singleton is one object per share scope. Two hosts that load the same containers but do not join one share scope can each select a different provider.
 - Code that calls `sys.modules["importlib"].import_module("name")`, and a library outside the container that imports on the container's behalf, use the real import system. Only code that runs with the container's `__builtins__` gets the container's `importlib`.

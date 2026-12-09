@@ -213,7 +213,7 @@ FederationError: [ Federation Runtime ]: Version 2.14.4 from catalog of shared s
 ## Limitations
 
 - Only code that runs inside a container gets the container's import resolution. A library outside it that imports on the container's behalf, or code that reaches `sys.modules["importlib"]` directly, uses the real import system.
-- Two threads importing two container modules that import each other get Python's usual answer: one of them sees a module that is still executing.
+- Two threads importing two container modules that import each other get Python's usual answer. One of them sees a module that is still executing.
 - `importlib.metadata` is process-global, so a bundled library sees the host's distribution metadata.
 - A library with C extensions cannot be bundled. Share it as `import = "installed"`, normally as a singleton.
 - A singleton is one object per share scope. Hosts that do not join one share scope can each select a different provider.
