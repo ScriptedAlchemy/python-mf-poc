@@ -4,10 +4,12 @@ degrades a remote that cannot be reached instead of failing the shell."""
 from __future__ import annotations
 
 from types import ModuleType
-from typing import Any
 
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
+
+from module_federation import FederationRuntimePlugin
+from module_federation.runtime.payloads import ErrorLoadRemotePayload, FetchPayload
 
 UNREACHABLE = {"RUNTIME-003", "RUNTIME-008"}
 
@@ -25,19 +27,18 @@ def fallback_routes(request_id: str, reason: str) -> ModuleType:
     return module
 
 
-class StorefrontPlugin:
+class StorefrontPlugin(FederationRuntimePlugin):
     name = "storefront-shell"
 
     def __init__(self) -> None:
         self.fetched: list[tuple[str, str]] = []
         self.degraded: dict[str, str] = {}
 
-    def fetch(self, url: str, init: dict[str, Any], remote_info: Any, context: dict[str, Any]) -> None:
-        init["headers"]["User-Agent"] = "storefront-shell"
-        self.fetched.append((url, context["resource_type"]))
-        return None
+    def fetch(self, args: FetchPayload) -> None:
+        args["init"]["headers"]["User-Agent"] = "storefront-shell"
+        self.fetched.append((args["url"], args["resource_context"]["resource_type"]))
 
-    def error_load_remote(self, args: dict[str, Any]) -> ModuleType | None:
+    def error_load_remote(self, args: ErrorLoadRemotePayload) -> ModuleType | None:
         error = args["error"]
         if args["lifecycle"] != "on_load" or getattr(error, "code", None) not in UNREACHABLE:
             return None
