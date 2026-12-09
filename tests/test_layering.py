@@ -27,3 +27,19 @@ def test_runtime_imports_only_the_standard_library_and_itself():
             if level > 1 or name.split(".")[0] not in sys.stdlib_module_names | {"__future__"}:
                 offenders.append(f"{path.name}: {'.' * level}{name}")
     assert offenders == []
+
+
+def test_runtime_leaves_an_unspecified_remote_type_for_the_entry_plugin():
+    from module_federation.runtime.core import ModuleFederation
+    from support import StaticContainer
+
+    def load(args):
+        assert args["remote_info"].type is None
+        return StaticContainer({"./value": lambda: 7})
+
+    instance = ModuleFederation({
+        "name": "host",
+        "remotes": [{"name": "custom", "entry": "plugin-specific"}],
+        "plugins": [{"name": "loader", "load_entry": load}],
+    })
+    assert instance.load_remote("custom/value") == 7

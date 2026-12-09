@@ -236,3 +236,23 @@ def test_fetch_hook_distinguishes_manifest_and_module_resources(tmp_path):
         (cdn + "api.py", "inventory", "module"),
     ]
     assert all(resource_type == "module" for _, _, resource_type in fetched[1:])
+
+
+def test_manifest_fetch_failure_can_recover_through_load_entry_error():
+    class Entry:
+        def init(self, *args):
+            pass
+
+        def get(self, expose):
+            return lambda: 7
+
+    def recover(args):
+        assert args["remote_info"].type == "manifest"
+        return Entry()
+
+    host = create_instance({
+        "name": "host",
+        "remotes": [Remote("inventory", "http://127.0.0.1:9/mf-manifest.json")],
+        "plugins": [{"name": "retry", "load_entry_error": recover}],
+    })
+    assert host.load_remote("inventory/api") == 7
