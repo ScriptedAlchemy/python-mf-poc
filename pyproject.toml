@@ -19,7 +19,7 @@ dependencies = []
 
 [project.urls]
 Homepage = "https://module-federation.io"
-Repository = "https://github.com/ScriptedAlchemy/python-mf-poc"
+Repository = "https://github.com/module-federation/python"
 "Module Federation (JavaScript)" = "https://github.com/module-federation/core"
 
 [project.optional-dependencies]

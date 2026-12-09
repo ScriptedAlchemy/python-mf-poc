@@ -46,8 +46,8 @@ files respectively. Remove the temporary bundle afterward.
 ## Releases
 
 Publish exclusively through the [release workflow](.github/workflows/release.yml)
-with GitHub OIDC. PyPI's trusted publisher must match owner `ScriptedAlchemy`,
-repository `python-mf-poc`, workflow `release.yml` and environment `pypi`.
+with GitHub OIDC. PyPI's trusted publisher must match owner `module-federation`,
+repository `python`, workflow `release.yml` and environment `pypi`.
 For TestPyPI, configure its publisher separately with environment `testpypi`.
 
 For an authorized release, merge an unused version in `pyproject.toml` to

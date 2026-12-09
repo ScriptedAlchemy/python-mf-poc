@@ -10,11 +10,11 @@ own private modules. The runtime uses the standard library and supports Python
 Run this in your project's virtual environment.
 
 ```sh
-python -m pip install 'module-federation @ git+https://github.com/ScriptedAlchemy/python-mf-poc.git@main'
+python -m pip install 'module-federation @ git+https://github.com/module-federation/python.git@main'
 ```
 
 Pin a full commit SHA in place of `main` for reproducible installs. For the CLI
-alone, use `uv tool install git+https://github.com/ScriptedAlchemy/python-mf-poc.git`.
+alone, use `uv tool install git+https://github.com/module-federation/python.git`.
 
 ## Serve a remote
 
