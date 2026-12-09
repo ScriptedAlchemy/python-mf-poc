@@ -15,7 +15,6 @@ from .semver import js_number, satisfy
 from .types import (
     DEFAULT_SCOPE,
     LoadShareExtraOptions,
-    Options,
     Shared,
     ShareConfig,
     ShareInfos,
@@ -95,26 +94,24 @@ def format_share(share_args: Shared, from_: str, name: str, share_strategy: Shar
     return formatted
 
 
-def format_share_configs(prev_options: Options, new_options: UserOptions) -> tuple[ShareInfos, ShareInfos]:
-    """Returns ``(all_share_infos, new_share_infos)``.
+def format_share_configs(options: UserOptions) -> ShareInfos:
+    return {
+        name: [format_share(arg, options.name, name, options.share_strategy) for arg in array_options(args)]
+        for name, args in (options.shared or {}).items()
+    }
 
-    Like the JS, ``all_share_infos`` is a shallow copy whose lists are the
-    previous options' lists, so appending a new version mutates them too.
-    """
-    from_ = new_options.name
-    new_infos: ShareInfos = {}
-    for pkg_name, args in (new_options.shared or {}).items():
-        new_infos[pkg_name] = [format_share(a, from_, pkg_name, new_options.share_strategy) for a in array_options(args)]
 
-    all_infos: ShareInfos = dict(prev_options.shared)
-    for key, infos in new_infos.items():
+def merge_share_infos(previous: ShareInfos, additions: ShareInfos) -> ShareInfos:
+    """Keep the existing version lists by reference, as upstream does."""
+    all_infos = dict(previous)
+    for key, infos in additions.items():
         if key not in all_infos:
             all_infos[key] = infos
             continue
         for info in infos:
             if not any(existing.version == info.version for existing in all_infos[key]):
                 all_infos[key].append(info)
-    return all_infos, new_infos
+    return all_infos
 
 
 def _number_like(version: str) -> bool:

@@ -13,7 +13,7 @@ import pytest
 
 from module_federation import LoadShareExtraOptions, ModuleFederation, Shared
 from module_federation.runtime.types import ShareConfig
-from support import Calls, StaticContainer
+from support import Calls, StaticContainer, in_threads
 
 POLICIES = [(s, singleton) for s in ("version-first", "loaded-first") for singleton in (True, False)]
 
@@ -192,3 +192,34 @@ def test_concurrent_module_init_runs_container_init_once():
 def test_share_config_dataclass_is_accepted():
     federation = ModuleFederation({"name": "h", "shared": {"pkg": Shared(version="1.0.0", get=lambda: lambda: 1, share_config=ShareConfig(singleton=True))}})
     assert federation.options.shared["pkg"][0].share_config.required_version == "^1.0.0"
+
+
+@pytest.mark.parametrize(("left", "right"), [
+    ("init_options", "init_options"),
+    ("init_options", "register_shared"),
+    ("register_shared", "register_shared"),
+])
+def test_overlapping_option_updates_keep_both_shared_packages(left, right):
+    from module_federation.runtime.global_state import federation_lock
+
+    overlap = threading.Barrier(2)
+
+    def after_register_share(args):
+        assert not federation_lock._is_owned()
+        overlap.wait(5)
+
+    instance = ModuleFederation({
+        "name": "host",
+        "plugins": [{"name": "overlap", "after_register_share": after_register_share}],
+    })
+
+    def update(method, package):
+        shared = {package: Shared(version="1.0.0", lib=lambda: package)}
+        if method == "init_options":
+            instance.init_options({"name": "host", "shared": shared})
+        else:
+            instance.register_shared(shared)
+
+    assert in_threads(lambda: update(left, "alpha"), lambda: update(right, "beta")) == [("ok", None), ("ok", None)]
+    assert set(instance.options.shared) == {"alpha", "beta"}
+    assert set(instance.share_scope_map["default"]) == {"alpha", "beta"}

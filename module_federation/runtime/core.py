@@ -11,7 +11,7 @@ from .hooks import FetchHook, PluginSystem, SeriesHook, SyncHook, SyncWaterfallH
 from .module import Module
 from .plugin import register_plugins
 from .remote import RemoteHandler
-from .share_utils import format_share_configs
+from .share_utils import format_share_configs, merge_share_infos
 from .shared import SharedHandler
 from .types import (
     DEFAULT_SCOPE,
@@ -71,15 +71,14 @@ class ModuleFederation:
         self.register_plugins([*default_options.plugins, *(user_options.plugins or [])])
         with federation_lock:
             FEDERATION.live_instances.add(self)
-        self.options = self.format_options(default_options, user_options)
+        self.format_options(user_options)
 
     def init_options(self, user_options: UserOptionsInput) -> Options:
         user_options = as_user_options(user_options)
         if user_options.name and user_options.name != self.options.name:
             coded_error(RUNTIME_010)
         self.register_plugins(user_options.plugins)
-        self.options = self.format_options(self.options, user_options)
-        return self.options
+        return self.format_options(user_options)
 
     def load_share(self, pkg_name: str, extra_options: LoadShareExtraOptions | None = None) -> Any:
         """Returns the provider's factory (call it for the module), or ``False`` when nothing provides it."""
@@ -115,28 +114,36 @@ class ModuleFederation:
     ) -> None:
         self.shared_handler.init_share_scope_map(scope_name, share_scope, host_share_scope_map)
 
-    def format_options(self, global_options: Options, user_options: UserOptions) -> Options:
-        share_info, _ = format_share_configs(global_options, user_options)
+    def format_options(self, user_options: UserOptions) -> Options:
+        preview = format_share_configs(user_options)
+        with federation_lock:
+            global_options = self.options
+            share_info = merge_share_infos(global_options.shared, preview)
         res = self.hooks.lifecycle.before_init.emit(
             {"origin": self, "user_options": user_options, "options": global_options, "share_info": share_info}
         )
         user_res: UserOptions = res["user_options"]
         global_res: Options = res["options"]
-        remotes = self.remote_handler.format_and_register_remote(global_res, user_res)
-        all_share_infos, _ = self.shared_handler.register_shared(global_res, user_res)
-        plugins = list(global_res.plugins)
-        for plugin in user_res.plugins or []:
-            if not any(p is plugin for p in plugins):
-                plugins.append(plugin)
-        options = Options(
-            name=user_options.name or global_options.name,
-            id=user_res.id or global_options.id,
-            version=user_options.version if user_options.version is not None else global_options.version,
-            remotes=remotes,
-            shared=all_share_infos,
-            plugins=plugins,
-            share_strategy=user_options.share_strategy or global_options.share_strategy,
-        )
+        self.remote_handler.format_and_register_remote(global_res, user_res)
+        additions = format_share_configs(user_res)
+        self.shared_handler.register_shared(user_res.name, additions)
+
+        with federation_lock:
+            current = self.options
+            base = current if global_res is global_options else global_res
+            plugins = list(base.plugins)
+            for plugin in user_res.plugins or []:
+                if not any(p is plugin for p in plugins):
+                    plugins.append(plugin)
+            options = self.options = Options(
+                name=user_options.name or current.name,
+                id=user_res.id or current.id,
+                version=user_options.version if user_options.version is not None else current.version,
+                remotes=base.remotes,
+                shared=merge_share_infos(base.shared, additions),
+                plugins=plugins,
+                share_strategy=user_options.share_strategy or current.share_strategy,
+            )
         self.hooks.lifecycle.init.emit({"origin": self, "options": options})
         return options
 
@@ -147,7 +154,7 @@ class ModuleFederation:
         self.remote_handler.register_remotes(remotes, force=force)
 
     def register_shared(self, shared: dict[str, Shared | list[Shared]]) -> None:
-        self.shared_handler.register_shared(
-            self.options,
-            UserOptions(name=self.options.name, shared=as_user_options({"name": self.name, "shared": shared}).shared),
-        )
+        additions = format_share_configs(as_user_options({"name": self.name, "shared": shared}))
+        self.shared_handler.register_shared(self.name, additions)
+        with federation_lock:
+            self.options.shared = merge_share_infos(self.options.shared, additions)

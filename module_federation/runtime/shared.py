@@ -18,7 +18,6 @@ from .hooks import PluginSystem, SeriesHook, SyncHook, SyncWaterfallHook
 from .share_utils import (
     acquiring_elsewhere,
     add_use_in,
-    format_share_configs,
     get_registered_share,
     get_shared_versions,
     get_target_shared_options,
@@ -31,13 +30,11 @@ from .types import (
     InitToken,
     LoadShareExtraOptions,
     Loading,
-    Options,
     Shared,
     ShareInfos,
     ShareScope,
     ShareScopeMap,
     ShareStrategy,
-    UserOptions,
     js_falsy,
 )
 
@@ -127,8 +124,7 @@ class SharedHandler:
         except Exception as exc:  # noqa: BLE001
             warn(exc)
 
-    def register_shared(self, global_options: Options, user_options: UserOptions) -> tuple[ShareInfos, ShareInfos]:
-        all_share_infos, new_share_infos = format_share_configs(global_options, user_options)
+    def register_shared(self, name: str, new_share_infos: ShareInfos) -> None:
         for infos in new_share_infos.values():
             for info in infos:
                 info._provider = self.host._share_identity
@@ -145,7 +141,7 @@ class SharedHandler:
                             self.set_shared(
                                 pkg_name,
                                 info,
-                                from_=user_options.name,
+                                from_=name,
                                 lib=info.lib,
                                 get=info.get,
                                 loaded=info.loaded or bool(info.lib),
@@ -153,7 +149,6 @@ class SharedHandler:
                         now = get_shared_versions(self.share_scope_map.get(sc), pkg_name)
                         current = now.get(info.version) if now else None
                     self._emit_after_register_share(pkg_name, sc, info, previous, current, "runtime")
-        return all_share_infos, new_share_infos
 
     def load_share(self, pkg_name: str, extra_options: LoadShareExtraOptions | None = None) -> Any:
         host = self.host
