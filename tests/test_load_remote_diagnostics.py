@@ -119,12 +119,12 @@ def test_the_name_option_cannot_change():
     assert info.value.code == "RUNTIME-010"
 
 
-def test_deferred_raw_factory_runs_under_the_federation_lock():
+def test_immediate_and_deferred_factories_run_outside_the_federation_lock():
     entry = StaticContainer({"./value": federation_lock._is_owned})
     instance = ModuleFederation({"name": "host", "remotes": [Remote("remote", entry, type="module")]})
-    assert instance.load_remote("remote/value") is True
+    assert instance.load_remote("remote/value") is False
     factory = instance.load_remote("remote/value", load_factory=False)
-    assert factory() is True
+    assert factory() is False
 
 
 def test_after_execute_factory_observer_receives_its_own_error():

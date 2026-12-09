@@ -19,6 +19,7 @@ from .errors import (
 from .global_state import GLOBAL_LOADING, federation_lock
 from .types import (
     DEFAULT_SCOPE,
+    CircularLoading,
     InitScope,
     Loading,
     Remote,
@@ -158,21 +159,25 @@ def get_remote_entry(
         return remote_entry_exports
 
     key = get_remote_entry_unique_key(remote_info)
-    loading = GLOBAL_LOADING.get(key)
-    if loading is None:
-        loading = Loading(lambda: _load_entry(origin, remote_info, resource_context, _in_error_handling))
-        GLOBAL_LOADING[key] = loading
-        _loading_origins[loading] = origin
+
+    def load() -> Any:
         try:
-            return loading.result()
+            return _load_entry(origin, remote_info, resource_context, _in_error_handling)
         except BaseException:
             # A rejected load is dropped so a later call can retry; only this
             # attempt's own record is removed, never a newer one.
-            if GLOBAL_LOADING.get(key) is loading:
-                del GLOBAL_LOADING[key]
+            with federation_lock:
+                if GLOBAL_LOADING.get(key) is loading:
+                    del GLOBAL_LOADING[key]
             raise
 
-    if _loading_origins.get(loading) is origin:
+    with federation_lock:
+        loading = GLOBAL_LOADING.get(key)
+        if loading is None:
+            loading = GLOBAL_LOADING[key] = Loading(load)
+            _loading_origins[loading] = origin
+        started_here = _loading_origins.get(loading) is origin
+    if started_here:
         return loading.result()
     try:
         result = loading.result()
@@ -210,7 +215,7 @@ class Module:
         self.remote_info = remote_info
         self.host = host
         self.inited = False
-        self.initing = False
+        self._init: Loading | None = None
         self.remote_entry_exports: RemoteEntryExports | None = None
         self.lib: RemoteEntryExports | None = None
 
@@ -232,24 +237,56 @@ class Module:
         self.remote_entry_exports = entry
         return entry
 
+    @property
+    def initing(self) -> bool:
+        return self._init is not None
+
+    @property
+    def initing_here(self) -> bool:
+        loading = self._init
+        return loading is not None and loading.running_here
+
     def init(
         self,
         id: str | None = None,
         raw_init_scope: InitScope | None = None,
         expose: str | None = None,
         resource_context: Any = None,
+        *,
+        skip_circular: bool = False,
     ) -> RemoteEntryExports:
-        """Runs the container's ``init`` once. Callers wait on the federation lock
-        instead of an init promise; a re-entrant call sees the init as cached."""
+        """Runs the container's ``init`` once. Another thread waits for the
+        running init, as a JS caller awaits ``initPromise``; a re-entrant call
+        on the thread running it sees the init as cached.
+
+        ``skip_circular`` serves ``initialize_sharing``: when the thread
+        running this init is itself waiting on the caller, return without
+        waiting, as JS skips a module that is ``initing``.
+        """
         loader = self.host.loader_hook.lifecycle
         entry = self.get_entry(expose, resource_context)
-        if self.inited or self.initing:
-            loader.after_init_remote.emit(
-                {"id": id, "remote_info": self.remote_info, "remote_entry_exports": entry, "cached": True, "origin": self.host}
-            )
+        event = {"id": id, "remote_info": self.remote_info, "remote_entry_exports": entry, "origin": self.host}
+        with federation_lock:
+            loading = None if self.inited else self._init
+            first = not self.inited and loading is None
+            if first:
+                loading = self._init = Loading(lambda: self._run_init(entry, id, raw_init_scope))
+        if loading is None or loading.running_here:
+            loader.after_init_remote.emit({**event, "cached": True})
             return entry
+        cached = {} if first else {"cached": True}
+        try:
+            loading.result()
+        except Exception as init_error:
+            if skip_circular and isinstance(init_error, CircularLoading) and init_error.loading is loading:
+                return entry
+            loader.after_init_remote.emit({**event, "error": init_error, **cached})
+            raise
+        loader.after_init_remote.emit({**event, **cached})
+        return entry
 
-        self.initing = True
+    def _run_init(self, entry: RemoteEntryExports, id: str | None, raw_init_scope: InitScope | None) -> None:
+        loader = self.host.loader_hook.lifecycle
         try:
             loader.before_init_remote.emit({"id": id, "remote_info": self.remote_info, "origin": self.host})
             init_options, share_scope, init_scope = create_remote_entry_init_options(
@@ -291,23 +328,8 @@ class Module:
                 {**container_options, "id": id, "remote_entry_exports": entry}
             )
             self.inited = True
-        except Exception as init_error:
-            loader.after_init_remote.emit(
-                {
-                    "id": id,
-                    "remote_info": self.remote_info,
-                    "remote_entry_exports": entry,
-                    "error": init_error,
-                    "origin": self.host,
-                }
-            )
-            raise
         finally:
-            self.initing = False
-        loader.after_init_remote.emit(
-            {"id": id, "remote_info": self.remote_info, "remote_entry_exports": entry, "origin": self.host}
-        )
-        return entry
+            self._init = None
 
     def get(self, id: str, expose: str, load_factory: bool = True) -> Any:
         loader = self.host.loader_hook.lifecycle
@@ -360,11 +382,7 @@ class Module:
             raise
 
         if not load_factory:
-            def deferred() -> Any:
-                with federation_lock:
-                    return factory()
-
-            return deferred
+            return factory
         context = {"id": id, "expose": expose, "module_info": self.remote_info, "load_factory": load_factory, "origin": self.host}
         loader.before_execute_factory.emit(dict(context))
         try:

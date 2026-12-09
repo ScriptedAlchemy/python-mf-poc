@@ -71,16 +71,15 @@ class ModuleFederation:
         self.register_plugins([*default_options.plugins, *(user_options.plugins or [])])
         with federation_lock:
             FEDERATION.live_instances.add(self)
-            self.options = self.format_options(default_options, user_options)
+        self.options = self.format_options(default_options, user_options)
 
     def init_options(self, user_options: UserOptionsInput) -> Options:
-        with federation_lock:
-            user_options = as_user_options(user_options)
-            if user_options.name and user_options.name != self.options.name:
-                coded_error(RUNTIME_010)
-            self.register_plugins(user_options.plugins)
-            self.options = self.format_options(self.options, user_options)
-            return self.options
+        user_options = as_user_options(user_options)
+        if user_options.name and user_options.name != self.options.name:
+            coded_error(RUNTIME_010)
+        self.register_plugins(user_options.plugins)
+        self.options = self.format_options(self.options, user_options)
+        return self.options
 
     def load_share(self, pkg_name: str, extra_options: LoadShareExtraOptions | None = None) -> Any:
         """Returns the provider's factory (call it for the module), or ``False`` when nothing provides it."""
@@ -148,8 +147,7 @@ class ModuleFederation:
         self.remote_handler.register_remotes(remotes, force=force)
 
     def register_shared(self, shared: dict[str, Shared | list[Shared]]) -> None:
-        with federation_lock:
-            self.shared_handler.register_shared(
-                self.options,
-                UserOptions(name=self.options.name, shared=as_user_options({"name": self.name, "shared": shared}).shared),
-            )
+        self.shared_handler.register_shared(
+            self.options,
+            UserOptions(name=self.options.name, shared=as_user_options({"name": self.name, "shared": shared}).shared),
+        )

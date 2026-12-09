@@ -67,6 +67,15 @@ class Loading:
     def fulfilled_value(self) -> Any:
         return self._value if self._state == "fulfilled" else None
 
+    @property
+    def running_here(self) -> bool:
+        return self._state == "running" and self._owner == threading.get_ident()
+
+    @property
+    def in_flight_elsewhere(self) -> bool:
+        """Created or being run by another thread, and not settled yet."""
+        return self._state in ("pending", "running") and self._owner != threading.get_ident()
+
     def result(self) -> Any:
         if self._state == "fulfilled":
             return self._value

@@ -13,9 +13,10 @@ from .types import Loading, ShareScopeMap
 if TYPE_CHECKING:
     from .core import ModuleFederation
 
-# Guards share-scope mutation, share resolution and container module execution,
-# the way the import lock guards sys.modules. Re-entrant because a shared getter
-# or a remote module may import another federated module.
+# Guards the federation's bookkeeping: share scopes, options, module caches, the
+# entry cache and the scope registry. Lock order: a thread holding it never does
+# I/O, never imports, never waits for a Loading and never calls a hook, getter,
+# factory or container. Re-entrant so one bookkeeping step can call another.
 federation_lock = threading.RLock()
 
 

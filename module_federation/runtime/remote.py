@@ -16,6 +16,7 @@ from .types import (
     Options,
     PreloadRemoteArgs,
     Remote,
+    RemoteInfo,
     Shared,
     UserOptions,
     js_falsy,
@@ -86,18 +87,14 @@ class RemoteHandler:
     def set_id_to_remote_map(self, id: str, match: dict[str, Any]) -> None:
         remote, expose = match["remote"], match["expose"]
         name, alias = remote.name, remote.alias
-        self.id_to_remote_map[id] = {"name": name, "expose": expose}
-        if alias and id.startswith(name):
-            self.id_to_remote_map[id.replace(name, alias, 1)] = {"name": name, "expose": expose}
-            return
-        if alias and id.startswith(alias):
-            self.id_to_remote_map[id.replace(alias, name, 1)] = {"name": name, "expose": expose}
+        with federation_lock:
+            self.id_to_remote_map[id] = {"name": name, "expose": expose}
+            if alias and id.startswith(name):
+                self.id_to_remote_map[id.replace(name, alias, 1)] = {"name": name, "expose": expose}
+            elif alias and id.startswith(alias):
+                self.id_to_remote_map[id.replace(alias, name, 1)] = {"name": name, "expose": expose}
 
     def load_remote(self, id: str, load_factory: bool = True, from_: CallFrom = "runtime") -> Any:
-        with federation_lock:
-            return self._load_remote(id, load_factory, from_)
-
-    def _load_remote(self, id: str, load_factory: bool, from_: CallFrom) -> Any:
         host = self.host
         lifecycle = self.hooks.lifecycle
         start = match_remote_with_name_and_expose(host.options.remotes, id)
@@ -175,46 +172,49 @@ class RemoteHandler:
 
     def preload_remote(self, preload_options: list[PreloadRemoteArgs | str]) -> None:
         """Loads and inits each remote's entry without executing any expose factory."""
-        with federation_lock:
-            host = self.host
-            lifecycle = self.hooks.lifecycle
-            lifecycle.before_preload_remote.emit({"preload_ops": preload_options, "options": host.options, "origin": host})
-            results: list[dict[str, Any]] = []
-            preload_error: BaseException | None = None
-            for item in preload_options:
-                name = item if isinstance(item, str) else item.name_or_alias
-                remote = match_remote(host.options.remotes, name)
-                try:
-                    if remote is None:
-                        coded_error(RUNTIME_004, {"hostName": host.options.name, "requestId": name})
-                    module = host.module_cache.get(remote.name)
-                    if module is None:
-                        module = host.module_cache[remote.name] = Module(get_remote_info(remote), host)
-                    preload_id = f"{remote.name}/*"
-                    module.init(preload_id, None, None, {"initiator": "preloadRemote", "id": preload_id, "resource_type": "remoteEntry", "url": remote.entry})
-                    results.append({"remote": remote, "id": preload_id, "status": "success"})
-                except Exception as exc:  # noqa: BLE001 - collected and raised after the hook
-                    results.append({"remote": remote, "id": f"{name}/*", "status": "error", "error": exc})
-                    preload_error = exc if preload_error is None else preload_error
-            lifecycle.after_preload_remote.emit(
-                {"preload_ops": preload_options, "options": host.options, "origin": host, "results": results, "error": preload_error}
-            )
-            if preload_error is not None:
-                raise preload_error
+        host = self.host
+        lifecycle = self.hooks.lifecycle
+        lifecycle.before_preload_remote.emit({"preload_ops": preload_options, "options": host.options, "origin": host})
+        results: list[dict[str, Any]] = []
+        preload_error: BaseException | None = None
+        for item in preload_options:
+            name = item if isinstance(item, str) else item.name_or_alias
+            remote = match_remote(host.options.remotes, name)
+            try:
+                if remote is None:
+                    coded_error(RUNTIME_004, {"hostName": host.options.name, "requestId": name})
+                module = self._module(remote.name, get_remote_info(remote))
+                preload_id = f"{remote.name}/*"
+                module.init(preload_id, None, None, {"initiator": "preloadRemote", "id": preload_id, "resource_type": "remoteEntry", "url": remote.entry})
+                results.append({"remote": remote, "id": preload_id, "status": "success"})
+            except Exception as exc:  # noqa: BLE001 - collected and raised after the hook
+                results.append({"remote": remote, "id": f"{name}/*", "status": "error", "error": exc})
+                preload_error = exc if preload_error is None else preload_error
+        lifecycle.after_preload_remote.emit(
+            {"preload_ops": preload_options, "options": host.options, "origin": host, "results": results, "error": preload_error}
+        )
+        if preload_error is not None:
+            raise preload_error
 
     def register_remotes(self, remotes: list[Remote], force: bool = False) -> None:
-        with federation_lock:
-            for remote in remotes:
-                self.register_remote(remote, self.host.options.remotes, force=force)
+        for remote in remotes:
+            self.register_remote(remote, self.host.options.remotes, force=force)
 
     def init_raw_container(self, name: str, url: str, container: Any) -> Module:
+        module = Module(get_remote_info(Remote(name=name, entry=url)), self.host)
+        module.remote_entry_exports = container
         with federation_lock:
-            module = Module(get_remote_info(Remote(name=name, entry=url)), self.host)
-            module.remote_entry_exports = container
             previous = self.host.module_cache.get(name)
             self.host.module_cache[name] = module
-            if previous is not None:
-                self._release_module(previous)
+            released = self._release_module(previous) if previous is not None else []
+        _dispose(released)
+        return module
+
+    def _module(self, name: str, remote_info: RemoteInfo) -> Module:
+        with federation_lock:
+            module = self.host.module_cache.get(name)
+            if module is None:
+                module = self.host.module_cache[name] = Module(remote_info, self.host)
             return module
 
     def get_remote_module_and_options(self, id: str) -> tuple[Module, dict[str, Any], dict[str, Any]]:
@@ -263,11 +263,7 @@ class RemoteHandler:
             "The 'beforeRequest' hook was executed, but it failed to return the correct 'remote' and "
             f"'expose' values while loading {id_res}.",
         )
-        module = host.module_cache.get(remote.name)
-        module_options = {"host": host, "remote_info": remote_info}
-        if module is None:
-            module = host.module_cache[remote.name] = Module(remote_info, host)
-        return module, module_options, match
+        return self._module(remote.name, remote_info), {"host": host, "remote_info": remote_info}, match
 
     def register_remote(self, remote: Remote, target_remotes: list[Remote], force: bool = False) -> None:
         host = self.host
@@ -292,16 +288,20 @@ class RemoteHandler:
 
         lifecycle = self.hooks.lifecycle
         lifecycle.before_register_remote.emit({"remote": remote, "origin": host})
-        registered = next((item for item in target_remotes if item.name == remote.name), None)
-        if registered is None:
-            normalize()
-            target_remotes.append(remote)
-            lifecycle.register_remote.emit({"remote": remote, "origin": host})
-        elif force:
-            self.remove_remote(registered)
-            normalize()
-            target_remotes.append(remote)
-            lifecycle.register_remote.emit({"remote": remote, "origin": host})
+        released: list[Any] = []
+        try:
+            with federation_lock:
+                registered = next((item for item in target_remotes if item.name == remote.name), None)
+                if registered is not None and not force:
+                    return
+                if registered is not None:
+                    released = self._remove(registered)
+                normalize()
+                target_remotes.append(remote)
+        finally:
+            self._dispose_removed(released)
+        lifecycle.register_remote.emit({"remote": remote, "origin": host})
+        if registered is not None:
             warn(
                 f'The remote "{remote.name}" is already registered. '
                 "Please note that overriding it may cause unexpected errors."
@@ -309,15 +309,28 @@ class RemoteHandler:
 
     def remove_remote(self, remote: Remote) -> None:
         with federation_lock:
-            try:
-                self.host.options.remotes[:] = [item for item in self.host.options.remotes if item.name != remote.name]
-                module = self.host.module_cache.pop(remote.name, None)
-                if module is not None:
-                    self._release_module(module)
-            except Exception as exc:
-                logger.error(f"removeRemote failed: {exc}")
+            released = self._remove(remote)
+        self._dispose_removed(released)
 
-    def _release_module(self, module: Module) -> None:
+    @staticmethod
+    def _dispose_removed(released: list[Any]) -> None:
+        try:
+            _dispose(released)
+        except Exception as exc:
+            logger.error(f"removeRemote failed: {exc}")
+
+    def _remove(self, remote: Remote) -> list[Any]:
+        """Forgets a remote and returns the entries nothing holds any more. The caller holds the federation lock."""
+        try:
+            self.host.options.remotes[:] = [item for item in self.host.options.remotes if item.name != remote.name]
+            module = self.host.module_cache.pop(remote.name, None)
+            return self._release_module(module) if module is not None else []
+        except Exception as exc:
+            logger.error(f"removeRemote failed: {exc}")
+            return []
+
+    def _release_module(self, module: Module) -> list[Any]:
+        """Drops what ``module`` alone kept alive and returns the entries to dispose once the lock is released."""
         instances = list(FEDERATION.live_instances)
         entry = module.remote_entry_exports
         key = get_remote_entry_unique_key(module.remote_info)
@@ -330,8 +343,9 @@ class RemoteHandler:
             # The address now means "the next load", while peers keep the object they hold.
             del GLOBAL_LOADING[key]
         if entry is None or any(peer.remote_entry_exports is entry for peer in peers):
-            return
+            return []
 
+        released: list[Any] = []
         owner = getattr(entry, "instance", None)
         if owner in instances:
             scopes = {
@@ -352,7 +366,7 @@ class RemoteHandler:
                         else:
                             remove_shared_version(scope, package, version)
             if retained:
-                return
+                return []
 
             for scope in scopes.values():
                 for versions in scope.values():
@@ -367,8 +381,12 @@ class RemoteHandler:
             dependencies = list(owner.module_cache.values())
             owner.module_cache.clear()
             for dependency in dependencies:
-                self._release_module(dependency)
+                released += self._release_module(dependency)
+        return [*released, entry]
 
+
+def _dispose(entries: list[Any]) -> None:
+    for entry in entries:
         dispose = getattr(entry, "dispose", None)
         if callable(dispose):
             dispose()
