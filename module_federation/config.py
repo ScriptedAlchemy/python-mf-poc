@@ -13,10 +13,13 @@ import importlib.metadata
 import importlib.util
 import re
 import tomllib
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from difflib import get_close_matches
 from pathlib import Path
 from typing import Any, Literal
 
+from .runtime.plugin import instantiate_plugin
 from .runtime.types import Remote, Shared, UserOptions
 
 ImportMode = Literal["installed", "bundled", False]
@@ -30,6 +33,62 @@ _PEP440 = re.compile(
     re.IGNORECASE,
 )
 _PRE = {"a": "a", "alpha": "a", "b": "b", "beta": "b", "c": "rc", "rc": "rc", "pre": "rc", "preview": "rc"}
+
+
+FEDERATION_FIELDS = {"name", "version", "shareStrategy", "shareScope", "exposes", "remotes", "shared", "exclude", "runtimePlugins"}
+REMOTE_FIELDS = {"entry", "alias", "shareScope"}
+SHARE_CONFIG_FIELDS = {"singleton", "requiredVersion", "strictVersion", "eager"}
+SHARED_FIELDS = SHARE_CONFIG_FIELDS | {"import", "version", "distribution", "shareScope"}
+
+
+def reject_unknown_fields(table: dict[str, Any], fields: set[str], where: str) -> None:
+    for key in table:
+        if key not in fields:
+            closest = get_close_matches(key, sorted(fields), n=1, cutoff=0)[0]
+            raise ValueError(f"{where} has unknown field {key!r}. Did you mean {closest!r}?")
+
+
+@dataclass(frozen=True)
+class PluginReference:
+    reference: str
+    options: dict[str, Any] | None = None
+
+    @property
+    def module(self) -> str:
+        return self.reference.partition(":")[0]
+
+    def to_wire(self) -> str | list[Any]:
+        return self.reference if self.options is None else [self.reference, self.options]
+
+
+def parse_runtime_plugins(value: Any, where: str) -> list[PluginReference]:
+    if not isinstance(value, list):
+        raise ValueError(f"{where} must be a list")
+    specs = []
+    for index, item in enumerate(value):
+        reference, options = item, None
+        if isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[1], dict):
+            reference, options = item
+        if isinstance(reference, str):
+            module, _, attribute = reference.partition(":")
+            if all(part.isidentifier() for part in [*module.split("."), *attribute.split(".")]):
+                specs.append(PluginReference(reference, options))
+                continue
+        raise ValueError(f"{where}[{index}] must be a module:attribute string or [module:attribute, options table]")
+    return specs
+
+
+def resolve_runtime_plugins(
+    specs: list[PluginReference], import_module: Callable[[str], Any] = importlib.import_module
+) -> list[Any]:
+    plugins = []
+    for spec in specs:
+        module, _, attribute = spec.reference.partition(":")
+        target = import_module(module)
+        for part in attribute.split("."):
+            target = getattr(target, part)
+        plugins.append(instantiate_plugin(target, spec.options))
+    return plugins
 
 
 def semver_from_pep440(version: str) -> str:
@@ -116,13 +175,22 @@ class FederationConfig:
     share_strategy: str = "version-first"
     share_scope: str | list[str] = "default"
     exposes: dict[str, str] = field(default_factory=dict)
-    remotes: dict[str, str] = field(default_factory=dict)
+    remotes: dict[str, str | Remote] = field(default_factory=dict)
     shared: dict[str, SharedSpec] = field(default_factory=dict)
     exclude: list[str] = field(default_factory=list)
+    runtime_plugins: list[PluginReference] = field(default_factory=list)
+
+    def configured_remotes(self, overrides: dict[str, str] | None = None) -> list[Remote]:
+        configured = {
+            name: replace(value) if isinstance(value, Remote) else Remote(name, value)
+            for name, value in self.remotes.items()
+        }
+        for name, entry in (overrides or {}).items():
+            configured[name] = replace(configured[name], entry=entry) if name in configured else Remote(name, entry)
+        return list(configured.values())
 
     def user_options(self, remotes: dict[str, str] | None = None, plugins: list[Any] | None = None) -> UserOptions:
         """Options for a host process: remotes from config (overridable) and installed shares."""
-        urls = {**self.remotes, **(remotes or {})}
         shared = {
             spec.name: share_installed(
                 spec.name, distribution=spec.distribution, share_scope=spec.share_scope, **spec.config
@@ -134,10 +202,10 @@ class FederationConfig:
         return UserOptions(
             name=self.name,
             version=self.version,
-            remotes=[Remote(name=name, entry=url) for name, url in urls.items()],
+            remotes=self.configured_remotes(remotes),
             shared=shared,
             share_strategy=self.share_strategy,  # type: ignore[arg-type]
-            plugins=plugins,
+            plugins=[*(plugins or []), *resolve_runtime_plugins(self.runtime_plugins)],
         )
 
 
@@ -146,6 +214,7 @@ def _parse_shared(name: str, raw: Any) -> SharedSpec:
         raw = {"requiredVersion": raw}
     if not isinstance(raw, dict):
         raise TypeError(f"[tool.federation.shared.{name}] must be a table or a version range")
+    reject_unknown_fields(raw, SHARED_FIELDS, f"[tool.federation.shared.{name}]")
     mode = raw.get("import", "installed")
     if mode not in ("installed", "bundled", False):
         raise ValueError(f'shared.{name}.import must be "installed", "bundled" or false, not {mode!r}')
@@ -161,7 +230,21 @@ def _parse_shared(name: str, raw: Any) -> SharedSpec:
     )
 
 
+def _parse_remote(name: str, value: Any) -> str | Remote:
+    where = f"[tool.federation.remotes.{name}]"
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, dict):
+        raise ValueError(f"{where} must be an entry string or table")
+    reject_unknown_fields(value, REMOTE_FIELDS, where)
+    entry = value.get("entry")
+    if not isinstance(entry, str) or not entry:
+        raise ValueError(f"{where} requires an entry string")
+    return Remote(name, entry, alias=value.get("alias"), share_scope=value.get("shareScope"))
+
+
 def parse_table(table: dict[str, Any], root: Path) -> FederationConfig:
+    reject_unknown_fields(table, FEDERATION_FIELDS, "[tool.federation]")
     if not table.get("name"):
         raise ValueError("[tool.federation] requires name")
     return FederationConfig(
@@ -171,9 +254,10 @@ def parse_table(table: dict[str, Any], root: Path) -> FederationConfig:
         share_strategy=table.get("shareStrategy", "version-first"),
         share_scope=table.get("shareScope", "default"),
         exposes={str(k): str(v) for k, v in (table.get("exposes") or {}).items()},
-        remotes={str(k): str(v) for k, v in (table.get("remotes") or {}).items()},
+        remotes={k: _parse_remote(k, v) for k, v in (table.get("remotes") or {}).items()},
         shared={str(k): _parse_shared(str(k), v) for k, v in (table.get("shared") or {}).items()},
         exclude=list(table.get("exclude") or []),
+        runtime_plugins=parse_runtime_plugins(table.get("runtimePlugins", []), "[tool.federation].runtimePlugins"),
     )
 
 

@@ -67,9 +67,9 @@ class RemoteHandler:
             {
                 "before_register_remote": SyncWaterfallHook("beforeRegisterRemote"),
                 "register_remote": SyncWaterfallHook("registerRemote"),
-                "before_request": SyncWaterfallHook("beforeRequest"),
+                "before_request": SyncWaterfallHook("before_request"),
                 "after_match_remote": SeriesHook("afterMatchRemote"),
-                "on_load": SeriesHook("onLoad"),
+                "on_load": SeriesHook("on_load"),
                 "after_load_remote": SeriesHook("afterLoadRemote"),
                 "error_load_remote": SeriesHook("errorLoadRemote"),
                 "before_preload_remote": SeriesHook("beforePreloadRemote"),
@@ -121,7 +121,10 @@ class RemoteHandler:
                 }
             )
             self.set_id_to_remote_map(id, match)
-            after_args = {"id": request_id, "expose": expose, "remote": remote_info, "options": options, "origin": host}
+            after_args = {
+                "id": request_id, "expose": expose, "remote": remote_info, "options": options,
+                "origin": host, "error": None, "recovered": False,
+            }
             return wrapper if callable(wrapper) else module_or_factory
         except Exception as load_error:
             try:
@@ -130,7 +133,8 @@ class RemoteHandler:
                         "id": id,
                         "error": load_error,
                         "from_": from_,
-                        "lifecycle": "onLoad",
+                        "lifecycle": "on_load",
+                        "options": host.options,
                         "expose": expose,
                         "remote": remote_info,
                         "origin": host,
@@ -143,6 +147,7 @@ class RemoteHandler:
                     "remote": remote_info,
                     "options": options,
                     "error": hook_error,
+                    "recovered": False,
                     "origin": host,
                 }
                 raise
@@ -153,6 +158,7 @@ class RemoteHandler:
                     "remote": remote_info,
                     "options": options,
                     "error": load_error,
+                    "recovered": False,
                     "origin": host,
                 }
                 raise
@@ -185,7 +191,7 @@ class RemoteHandler:
                     coded_error(RUNTIME_004, {"hostName": host.options.name, "requestId": name})
                 module = self._module(remote.name, get_remote_info(remote))
                 preload_id = f"{remote.name}/*"
-                module.init(preload_id, None, None, {"initiator": "preloadRemote", "id": preload_id, "resource_type": "remoteEntry", "url": remote.entry})
+                module.init(preload_id, None, None, {"initiator": "preload_remote", "id": preload_id, "resource_type": "remote_entry", "url": remote.entry})
                 results.append({"remote": remote, "id": preload_id, "status": "success"})
             except Exception as exc:  # noqa: BLE001 - collected and raised after the hook
                 results.append({"remote": remote, "id": f"{name}/*", "status": "error", "error": exc})
@@ -230,7 +236,9 @@ class RemoteHandler:
                     "origin": host,
                     "from_": "runtime",
                     "error": request_error,
-                    "lifecycle": "beforeRequest",
+                    "lifecycle": "before_request",
+                    "expose": None,
+                    "remote": None,
                 }
             )
             if js_falsy(args):
@@ -242,7 +250,10 @@ class RemoteHandler:
                 coded_error(RUNTIME_004, {"hostName": host.options.name, "requestId": id_res})
             except FederationError as match_error:
                 lifecycle.after_match_remote.emit(
-                    {"id": id_res, "options": host.options, "error": match_error, "origin": host}
+                    {
+                        "id": id_res, "options": host.options, "error": match_error, "origin": host,
+                        "pkg_name_or_alias": None, "expose": None, "remote": None, "remote_info": None,
+                    }
                 )
                 raise
         remote_info = get_remote_info(split.remote)
@@ -255,7 +266,7 @@ class RemoteHandler:
             "origin": host,
             "remote_info": remote_info,
         }
-        lifecycle.after_match_remote.emit(dict(found))
+        lifecycle.after_match_remote.emit({**found, "error": None})
         match = host.shared_handler.hooks.lifecycle.after_resolve.emit(found)
         remote, expose = match.get("remote"), match.get("expose")
         assert_(

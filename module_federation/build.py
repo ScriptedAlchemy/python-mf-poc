@@ -213,7 +213,6 @@ def _write_build(config: FederationConfig, stage: Path, dist: Path, remotes: dic
     )
     modules[BUILD_INFO_MODULE] = OwnedModule(BUILD_INFO_MODULE, f"{BUILD_INFO_MODULE}.py", False)
 
-    urls = {**config.remotes, **(remotes or {})}
     manifest = Manifest(
         id=config.name,
         name=config.name,
@@ -222,8 +221,12 @@ def _write_build(config: FederationConfig, stage: Path, dist: Path, remotes: dic
         share_scope=config.share_scope,
         exposes=dict(config.exposes),
         shared=shared,
-        remotes=[ManifestRemote(name=name, entry=url) for name, url in urls.items()],
+        remotes=[
+            ManifestRemote(name=r.name, entry=r.entry, alias=r.alias, share_scope=r.share_scope)
+            for r in config.configured_remotes(remotes)
+        ],
         modules=modules,
+        runtime_plugins=config.runtime_plugins,
     )
     try:
         manifest.validate()

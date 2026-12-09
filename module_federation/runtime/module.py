@@ -104,7 +104,10 @@ def _load_entry(origin: ModuleFederation, remote_info: RemoteInfo, resource_cont
                 )
             res = _load_module_entry(remote_info)
         loader_hook.after_load_entry.emit(
-            {"origin": origin, "remote_info": remote_info, "remote_entry_exports": res, "resource_context": resource_context}
+            {
+                "origin": origin, "remote_info": remote_info, "remote_entry_exports": res,
+                "resource_context": resource_context, "error": None, "recovered": False, "cached": False,
+            }
         )
         return res
     except Exception as load_error:
@@ -118,6 +121,7 @@ def _load_entry(origin: ModuleFederation, remote_info: RemoteInfo, resource_cont
                     "remote_entry_exports": None,
                     "global_loading": GLOBAL_LOADING,
                     "unique_key": get_remote_entry_unique_key(remote_info),
+                    "resource_context": resource_context,
                 }
             )
             if not js_falsy(recovered):
@@ -129,11 +133,15 @@ def _load_entry(origin: ModuleFederation, remote_info: RemoteInfo, resource_cont
                         "resource_context": resource_context,
                         "error": load_error,
                         "recovered": True,
+                        "cached": False,
                     }
                 )
                 return recovered
         loader_hook.after_load_entry.emit(
-            {"origin": origin, "remote_info": remote_info, "resource_context": resource_context, "error": load_error}
+            {
+                "origin": origin, "remote_info": remote_info, "resource_context": resource_context,
+                "error": load_error, "remote_entry_exports": None, "recovered": False, "cached": False,
+            }
         )
         raise
 
@@ -154,6 +162,8 @@ def get_remote_entry(
                 "remote_entry_exports": remote_entry_exports,
                 "resource_context": resource_context,
                 "cached": True,
+                "error": None,
+                "recovered": False,
             }
         )
         return remote_entry_exports
@@ -183,11 +193,17 @@ def get_remote_entry(
         result = loading.result()
     except BaseException as load_error:
         origin.loader_hook.lifecycle.after_load_entry.emit(
-            {"origin": origin, "remote_info": remote_info, "resource_context": resource_context, "error": load_error}
+            {
+                "origin": origin, "remote_info": remote_info, "resource_context": resource_context,
+                "error": load_error, "remote_entry_exports": None, "recovered": False, "cached": False,
+            }
         )
         raise
     origin.loader_hook.lifecycle.after_load_entry.emit(
-        {"origin": origin, "remote_info": remote_info, "remote_entry_exports": result, "resource_context": resource_context}
+        {
+            "origin": origin, "remote_info": remote_info, "remote_entry_exports": result,
+            "resource_context": resource_context, "error": None, "recovered": False, "cached": True,
+        }
     )
     return result
 
@@ -221,9 +237,9 @@ class Module:
 
     def get_entry(self, expose: str | None = None, resource_context: Any = None) -> RemoteEntryExports:
         context = resource_context or {
-            "initiator": "loadRemote",
+            "initiator": "load_remote",
             "id": compose_remote_request_id(self.remote_info.name, expose),
-            "resource_type": "remoteEntry",
+            "resource_type": "remote_entry",
             "url": self.remote_info.entry,
             "expose": expose,
         }
@@ -272,17 +288,17 @@ class Module:
             if first:
                 loading = self._init = Loading(lambda: self._run_init(entry, id, raw_init_scope))
         if loading is None or loading.running_here:
-            loader.after_init_remote.emit({**event, "cached": True})
+            loader.after_init_remote.emit({**event, "cached": True, "error": None})
             return entry
-        cached = {} if first else {"cached": True}
+        cached = {"cached": not first}
         try:
             loading.result()
         except Exception as init_error:
             if skip_circular and isinstance(init_error, CircularLoading) and init_error.loading is loading:
                 return entry
-            loader.after_init_remote.emit({**event, "error": init_error, **cached})
+            loader.after_init_remote.emit({**event, **cached, "error": init_error})
             raise
-        loader.after_init_remote.emit({**event, **cached})
+        loader.after_init_remote.emit({**event, **cached, "error": None})
         return entry
 
     def _run_init(self, entry: RemoteEntryExports, id: str | None, raw_init_scope: InitScope | None) -> None:
@@ -365,6 +381,7 @@ class Module:
                     "module_info": self.remote_info,
                     "remote_entry_exports": entry,
                     "module_factory": factory,
+                    "error": None,
                     "origin": self.host,
                 }
             )
@@ -376,6 +393,7 @@ class Module:
                     "module_info": self.remote_info,
                     "remote_entry_exports": entry,
                     "error": get_error,
+                    "module_factory": None,
                     "origin": self.host,
                 }
             )
@@ -387,8 +405,8 @@ class Module:
         loader.before_execute_factory.emit(dict(context))
         try:
             content = factory()
-            loader.after_execute_factory.emit({**context, "expose_module": content})
+            loader.after_execute_factory.emit({**context, "expose_module": content, "error": None})
         except Exception as execute_error:
-            loader.after_execute_factory.emit({**context, "error": execute_error})
+            loader.after_execute_factory.emit({**context, "expose_module": None, "error": execute_error})
             raise
         return content

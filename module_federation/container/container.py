@@ -33,7 +33,7 @@ from ..runtime.types import (
     SharedGetter,
     UserOptions,
 )
-from .manifest import Manifest, ManifestShared
+from .manifest import Manifest, ManifestShared, initialize_container_options
 from .scope import ContainerScope, is_initializing
 from .source import Source, fetch_text, is_url
 
@@ -58,21 +58,19 @@ class Container:
                 provided[share.name] = Shared(
                     version=version, get=getter, share_config=share.share_config(), scope=share.share_scope
                 )
-        self.instance = ModuleFederation(
-            UserOptions(
-                name=manifest.name,
-                id=f"{manifest.name}@{manifest.version}",
-                version=manifest.version,
-                remotes=[
-                    Remote(name=r.name, alias=r.alias, entry=source.resolve_entry(r.entry), share_scope=r.share_scope)
-                    for r in manifest.remotes
-                ],
-                shared=provided,
-                share_strategy=manifest.share_strategy,  # type: ignore[arg-type]
-                plugins=[manifest_plugin()],
-            )
+        options = UserOptions(
+            name=manifest.name,
+            id=f"{manifest.name}@{manifest.version}",
+            version=manifest.version,
+            remotes=[
+                Remote(name=r.name, alias=r.alias, entry=source.resolve_entry(r.entry), share_scope=r.share_scope)
+                for r in manifest.remotes
+            ],
+            shared=provided,
+            share_strategy=manifest.share_strategy,  # type: ignore[arg-type]
+            plugins=[manifest_plugin()],
         )
-        set_global_federation_instance(self.instance)
+        self.instance = ModuleFederation(UserOptions(name=options.name, id=options.id))
         self.scope = ContainerScope(
             manifest.name,
             manifest.modules,
@@ -81,6 +79,8 @@ class Container:
             self._consumes,
             self._consume,
         )
+        initialize_container_options(self, options)
+        set_global_federation_instance(self.instance)
 
     @property
     def exposes(self) -> list[str]:

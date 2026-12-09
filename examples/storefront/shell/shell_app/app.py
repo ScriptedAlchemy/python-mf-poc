@@ -8,7 +8,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, ConfigDict
 
 import module_federation
-from module_federation import Remote
+from module_federation import FederationRuntimePlugin, Remote
 from module_federation.config import load_config
 
 from .plugin import StorefrontPlugin
@@ -34,11 +34,14 @@ def mount_remotes(app: FastAPI) -> None:
 
 
 def create_app(
-    remotes: dict[str, str] | None = None, releases: dict[str, Remote] | None = None
+    remotes: dict[str, str] | None = None,
+    releases: dict[str, Remote] | None = None,
+    *,
+    plugins: list[FederationRuntimePlugin] | None = None,
 ) -> FastAPI:
     plugin = StorefrontPlugin()
     allowed_releases = dict(releases or {})
-    options = load_config(SHELL_DIR).user_options(remotes=remotes, plugins=[plugin])
+    options = load_config(SHELL_DIR).user_options(remotes=remotes, plugins=[plugin, *(plugins or [])])
     federation = module_federation.create_instance(options)
 
     app = FastAPI(title="storefront shell")

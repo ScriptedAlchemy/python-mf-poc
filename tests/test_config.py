@@ -61,3 +61,24 @@ def test_wire_keys_keep_mf_camel_case():
 def test_a_bundled_share_needs_a_version():
     with pytest.raises(ValueError, match="needs the version"):
         parse_table({"name": "x", "shared": {"tabulate": {"import": "bundled"}}}, root=__import__("pathlib").Path("."))
+
+
+@pytest.mark.parametrize(
+    ("fields", "key", "suggestion"),
+    [
+        ({"runtimePlugin": []}, "runtimePlugin", "runtimePlugins"),
+        ({"shared": {"sample": {"requiredVerion": "*"}}}, "requiredVerion", "requiredVersion"),
+        ({"remotes": {"sample": {"entry": "url", "shareScop": "test"}}}, "shareScop", "shareScope"),
+    ],
+)
+def test_unknown_config_keys_report_the_nearest_key(tmp_path, fields, key, suggestion):
+    with pytest.raises(ValueError) as info:
+        parse_table({"name": "demo", **fields}, root=tmp_path)
+    assert repr(key) in str(info.value)
+    assert repr(suggestion) in str(info.value)
+
+
+@pytest.mark.parametrize("reference", ["missing_colon", "mod:invalid-attribute", ["mod:plugin", 3], ["mod:plugin"]])
+def test_config_checks_plugin_reference_shape(tmp_path, reference):
+    with pytest.raises(ValueError, match=r"runtimePlugins\[0\]"):
+        parse_table({"name": "demo", "runtimePlugins": [reference]}, root=tmp_path)

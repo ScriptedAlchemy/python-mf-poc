@@ -112,12 +112,24 @@ def main() -> int:
     import pydantic
 
     import module_federation
+    from module_federation.plugins import observability, retry
+    from module_federation.plugins.observability import ObservabilityEvent
+    from module_federation.plugins.retry import RetryAttempt
     from shell_app import create_app
 
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as resources:
         stack = start_remotes(Path(tmp))
         resources.callback(stack.stop)
-        app = create_app(shell_remotes(stack), shell_releases(stack))
+        retries: list[RetryAttempt] = []
+        events: list[ObservabilityEvent] = []
+        app = create_app(
+            shell_remotes(stack),
+            shell_releases(stack),
+            plugins=[
+                retry({"retry_times": 1, "retry_delay": 0, "on_retry": retries.append}),
+                observability({"on_event": events.append}),
+            ],
+        )
         federation = app.state.federation
         shell = resources.enter_context(running_shell(app))
         order = {"items": [{"sku": "mug", "qty": 3}, {"sku": "rack", "qty": 1200}]}
@@ -171,6 +183,21 @@ def main() -> int:
 
         print("== 7. a remote that is down degrades through error_load_remote ==")
         show("GET", "/recommendations/for/mug", expected_status=503)
+        for attempt in retries:
+            if attempt["url"] == stack.down_url:
+                print(f"retry-plugin attempt {attempt['times']} for the recommendations manifest")
+                break
+        degraded = next(
+            event for event in events
+            if event["event_name"] == "after_load_remote" and event["request_id"] == "recommendations/routes"
+        )
+        print(f"observability-plugin {degraded['request_id']} recovered={degraded['recovered']} code={degraded['error_code']}")
+        completed = next(
+            event for event in events
+            if event["event_name"] == "after_load_remote" and event["request_id"] == "catalog/routes"
+        )
+        same_trace = [event["event_name"] for event in events if event["trace_id"] == completed["trace_id"]]
+        print(f"observability-plugin {completed['request_id']} in {completed['duration']:.1f} ms: {', '.join(same_trace)}")
         print("fetched by the shell's fetch hook:")
         for url, resource_type in app.state.plugin.fetched:
             print(f"  {resource_type:8} {url}")

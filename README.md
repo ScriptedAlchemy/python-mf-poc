@@ -212,11 +212,11 @@ FederationError: [ Federation Runtime ]: Version 2.14.4 from catalog of shared s
 
 ## Limitations
 
-- `importlib.import_module("name")` with a bare name resolves through the real import system, not the container's scope.
-- A native qualified import on another thread can see a remote module while it is still executing.
+- Only code that runs inside a container gets the container's import resolution. A library outside it that imports on the container's behalf, or code that reaches `sys.modules["importlib"]` directly, uses the real import system.
+- Two threads importing two container modules that import each other get Python's usual answer: one of them sees a module that is still executing.
 - `importlib.metadata` is process-global, so a bundled library sees the host's distribution metadata.
 - A library with C extensions cannot be bundled. Share it as `import = "installed"`, normally as a singleton.
-- One process-wide lock serializes federation work, including fetches during a load.
+- A singleton is one object per share scope. Hosts that do not join one share scope can each select a different provider.
 - Remote code runs with full trust in the host process, as in JS Module Federation.
 - A rebuild is validated in a staging directory and then renamed into place. The output path is briefly absent during the two renames, so a request to `federation serve` in that instant can get a 404.
 
