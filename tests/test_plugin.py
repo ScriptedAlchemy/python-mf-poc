@@ -215,21 +215,54 @@ def test_shipped_plugin_runs_only_on_its_container(tmp_path, monkeypatch):
     (remote / "pyproject.toml").write_text(
         '[tool.federation]\nname = "shipped"\nruntimePlugins = ["remote_plugin:create"]\n'
         '[tool.federation.exposes]\n"./value" = "value"\n'
+        '[tool.federation.remotes]\nnested = "before-rewrite"\n'
     )
+    nested = tmp_path / "dependency"
+    nested.mkdir()
+    (nested / "pyproject.toml").write_text('[tool.federation]\nname = "nested"\n[tool.federation.exposes]\n"./dep" = "dep"\n')
+    (nested / "dep.py").write_text("answer = 42\n")
+    dependency_entry = str(build_project(nested) / "mf-manifest.json")
     (remote / "remote_plugin.py").write_text(
         'events = []\n'
+        'def rewrite(args):\n'
+        '    events.append((args["origin"].name, args["remote"].name))\n'
+        f'    args["remote"].entry = {dependency_entry!r}\n'
         'def create():\n'
-        '    return {"name": "remote-only", "init": lambda args: events.append(args["origin"].name)}\n'
+        '    return {"name": "remote-only", "before_register_remote": rewrite}\n'
     )
-    (remote / "value.py").write_text('from remote_plugin import events\n')
+    (remote / "value.py").write_text('from remote_plugin import events\nfrom nested.dep import answer\n')
     (tmp_path / "remote_plugin.py").write_text('raise AssertionError("host module imported")\n')
     monkeypatch.syspath_prepend(str(tmp_path))
     server, base = serve_in_thread(build_project(remote))
     try:
         host = create_instance({"name": "host", "remotes": [Remote("shipped", f"{base}mf-manifest.json")]})
         result = host.load_remote("shipped/value")
-        assert result.events == ["shipped"]
+        assert result.events == [("shipped", "nested")]
+        assert result.answer == 42
         assert "remote-only" not in {plugin.get("name") for plugin in host.options.plugins}
     finally:
         server.shutdown()
         server.server_close()
+
+
+
+def test_shipped_plugins_keep_a_same_name_global_handler_already_bound(tmp_path):
+    from module_federation import Remote, create_instance
+    from module_federation.build import build_project
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.federation]\nname = "remote"\nruntimePlugins = ["plug:plugin"]\n'
+        '[tool.federation.exposes]\n"./value" = "value"\n'
+    )
+    (tmp_path / "plug.py").write_text(
+        'def fail(args):\n'
+        '    raise AssertionError("replaced existing handler")\n'
+        'plugin = {"name": "same-name", "init": fail}\n'
+    )
+    (tmp_path / "value.py").write_text("value = 42\n")
+    origins = []
+    register_global_plugins([{"name": "same-name", "init": lambda args: origins.append(args["origin"].name)}])
+    entry = build_project(tmp_path) / "mf-manifest.json"
+    host = create_instance({"name": "host", "remotes": [Remote("remote", str(entry))]})
+    assert host.load_remote("remote/value").value == 42
+    assert "host" in origins and "remote" in origins

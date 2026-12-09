@@ -17,6 +17,7 @@ from ..config import PluginReference, parse_runtime_plugins, reject_unknown_fiel
 from ..runtime.errors import RUNTIME_013, coded_error
 
 if TYPE_CHECKING:
+    from ..runtime.types import UserOptions
     from .container import Container
 
 
@@ -60,15 +61,13 @@ def _validate_fields(data: dict[str, Any]) -> None:
                     reject_unknown_fields(asset, {"sync", "async"}, f"{where}.assets.{kind}")
 
 
-def register_container_plugins(container: Container) -> None:
-    specs = container.manifest.runtime_plugins
-    if specs:
-        try:
-            plugins = resolve_runtime_plugins(specs, container.scope.require)
-            container.instance.register_plugins(plugins)
-        except BaseException:
-            container.scope.dispose()
-            raise
+def initialize_container_options(container: Container, options: UserOptions) -> None:
+    try:
+        options.plugins = [*(options.plugins or []), *resolve_runtime_plugins(container.manifest.runtime_plugins, container.scope.require)]
+        container.instance.init_options(options)
+    except BaseException:
+        container.scope.dispose()
+        raise
 
 
 def is_relative_file(file: str) -> bool:
