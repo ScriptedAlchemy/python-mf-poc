@@ -15,7 +15,7 @@ python tools/oracle/replay.py . tools/oracle/oracle-sparse.json
 
 Both recordings match: semver 464/464, remote id matching 11/11, and 400/400 sharing scenarios in each file. `tests/test_oracle.py` runs both under pytest.
 
-Python 3.12 with the example dependencies passed 281 tests and skipped the PEP 810 test. Python 3.15 with pytest passed 274 tests and skipped the storefront suite.
+Python 3.12 with the example dependencies passed 305 tests and skipped the PEP 810 test. Python 3.15 with pytest passed 298 tests and skipped the storefront suite. Python 3.11 with pytest passed 297 tests and skipped both.
 
 Two kinds of defects showed up only under the oracle:
 
@@ -30,7 +30,37 @@ An `import` statement is synchronous, and a running asyncio loop cannot be re-en
 - A provider's `loading` promise becomes a `Loading` that runs at most once and keeps its outcome. A failed acquisition stays failed and raises the same exception again, as the cached rejected promise does in JS.
 - `aload_remote` and `aload_share` run the synchronous call in `asyncio.to_thread`.
 
-One re-entrant lock, `federation_lock`, guards share-scope changes, share resolution, entry loading, container initialization, and immediate and deferred factory execution. Where JS coalesces overlapping federation loads through one pending promise, the second thread waits on the lock and sees the settled result. `tests/test_sharing_concurrency.py` verifies that callers share one getter acquisition and one result or failure.
+## Locks and waiting
+
+A federation call can wait in three places.
+
+- **Python's per-module import locks.** The import system holds a module's lock while the module executes. A second thread that imports the same module waits for it.
+- **`Loading`.** The JS `loading` promise. The entry cache, `Module.init`, and a share's getter each run through one. The first thread to ask runs the acquisition. Every other thread waits on an event and holds no lock.
+- **`federation_lock`.** One re-entrant lock for the bookkeeping: share scopes, options, module caches, the entry cache, and the scope registry.
+
+The lock-order rule is that `federation_lock` is always the last lock a thread takes. A thread that holds it does none of the following:
+
+- import a module, or do anything else that takes an import lock
+- read a file, fetch a URL, or write a log record
+- wait for a `Loading`
+- call a plugin hook, a shared getter, a factory, or a container's `init`, `get` or `dispose`
+
+A thread can take `federation_lock` while it holds an import lock or runs a `Loading`, because nothing that holds `federation_lock` waits for either. `tests/test_lock_scope.py` records whether the lock is held in every hook, getter, factory, fetch, and module body.
+
+"Load exactly once" comes from `Loading`, not from the lock. Each caller takes `federation_lock` to find the `Loading` or to create it, releases the lock, and then asks the `Loading` for its result. A removal collects the containers that nothing holds any more under the lock and disposes them after it releases the lock.
+
+A thread that would wait for a `Loading` first walks the wait-for graph: the thread that runs the `Loading`, the `Loading` that thread waits on, the thread that runs that one, and so on. If the walk reaches the waiting thread itself, the wait would never end, and `Loading.result` raises `CircularLoading` in that thread. The acquisition that thread was running fails with the error, and so does every thread that waits for that acquisition. `initialize_sharing` is the one caller that expects such a cycle. Two threads can initialize two remotes that list each other, and JS skips a remote whose `init` is in progress. The port skips the wait in that case and continues.
+
+Container code keeps module execution out of every `Loading`. A container's getter returns a factory at once, and the factory imports the module after the `Loading` has settled. So a thread that runs a `Loading` for a container does not wait for an import lock.
+
+JS callers interleave only at an `await`. Threads interleave anywhere, so two decisions needed a guard that JS does not need:
+
+- Version selection and re-registration count a record that another thread is acquiring as loaded. Otherwise a higher version registered during the acquisition would give a second consumer a second copy of a singleton.
+- `load_share` selects a record with the lock released, because the `resolve_share` hook takes part. It then claims the record under the lock only if default resolution still selects that record, and selects again if not.
+
+The thread that runs an acquisition still sees its own record as not loaded, as JS does. Every single-threaded sequence is unchanged, and both oracle recordings still match.
+
+A slow server shows what the single lock cost. With each `.py` file delayed by 0.25 s, one remote with five modules loads in 1.28 s. Two unrelated remotes on two threads took 2.57 s under the single lock and take 1.28 s now. An already-loaded remote's first lazy import waited 1.49 s while another remote downloaded, and waits 0.26 s now, which is its own file's delay.
 
 ## Module isolation: the Hybrid scope
 
@@ -58,7 +88,24 @@ A JS container keeps its modules in its own `__webpack_require__` cache. Python 
 
 The ambient design fails when functions, threads, or coroutines import outside the active container's context. A per-module `__import__` follows the code wherever it runs because a function's globals carry its module's `__builtins__`. A real `sys.modules` name lets pickle, `typing.get_type_hints`, and Pydantic find a class's module. The hybrid combines both.
 
-`tests/test_scope_matrix.py` turns every row the hybrid passes into a test against built containers on disk, plus the known gap.
+`tests/test_scope_matrix.py` turns every row into a test against built containers on disk.
+
+### The import system executes container modules
+
+The first hybrid built each module by hand: it created the module, put it in `sys.modules`, and ran `exec` under the federation lock. A second bakeoff replaced that with a loader, and the table's one failing row passed along with three rows the table did not have:
+
+| Behavior | hand-built modules | import system |
+| --- | --- | --- |
+| `importlib.import_module("name")` | fail | pass |
+| a second thread imports a qualified name during the load | fail (half-initialized module) | pass (waits) |
+| a failed module leaves no trace and can be retried | fail in the prototype | pass |
+| circular import inside a container | pass | pass |
+
+The `__mf__` finder returns a spec for each module the container owns. The spec's loader fetches the source in `exec_module`, puts the container's `__builtins__` in the module, and runs the code. `ContainerScope.require(local)` is `importlib.import_module` of the qualified name. CPython does the rest: it inserts the module in `sys.modules`, holds the per-module lock, makes other threads wait, detects a deadlock between two imports, binds the module on its parent, and removes it if the code raises.
+
+A repeated `import x` inside remote code does not go through `importlib` again. The scope keeps a dict of the owned modules that the import system has finished, and the container keeps the shared modules it has consumed. Neither dict takes a module that is still executing, so a second thread reaches that module through the import system and waits for it there. On Python 3.12 a repeated `import x` of an owned module costs about 410 ns, against about 990 ns when each import took the federation lock. A plain `import json` outside a container costs about 65 ns. The first load costs more than before: 40 chained modules from local disk load in about 3.7 ms, against about 3.2 ms, because the import system does more per module than a bare `exec`.
+
+`import importlib` in remote code returns a per-container module. Its `import_module` and `__import__` resolve a name the way an `import` statement in the calling module does, in the order below. Every other attribute is the real `importlib`, so `importlib.util`, `importlib.metadata`, `importlib.machinery` and `importlib.reload` work as usual. The host's `sys.modules["importlib"]` is untouched.
 
 Inside a container, the top-level name of an absolute import resolves in this order:
 
@@ -85,12 +132,16 @@ A container consumes the way `consumes.ts` does. It asks the share scope with it
 
 ## Limitations
 
-- `importlib.import_module("name")` with a bare name bypasses `__import__` and resolves through the real import system, so container code gets the host's module or none. A relative `importlib.import_module(".name", __package__)` works.
-- A native qualified import of a federated module can return it before execution finishes on another thread. The module is published in `sys.modules` before execution so dataclasses and Pydantic can look up the defining module. A cold native import can hold Python's per-module lock before it needs the federation lock. Federated execution can hold the federation lock before code calls `importlib.import_module`. Acquiring the per-module lock from the federation loader can therefore deadlock.
+- A thread that waits for a `Loading` is not visible to Python's import-lock deadlock detection, and a thread that waits for an import lock is not visible to the `Loading` wait-for graph. A cycle that mixes the two hangs. It needs a getter, an entry loader, or a hook that imports module M while another thread, in the middle of executing M, waits for that same acquisition. Container getters do not import, so only a user getter or plugin can build the cycle.
+- Two threads that import two container modules which import each other get Python's usual answer for that deadlock: one thread receives a module that is still executing. The same applies to two remotes that import each other while their modules execute.
+- `init_options` and `register_shared` do not merge atomically. Each bookkeeping step is atomic, but the hooks between the steps run with the lock released. Two threads that add different shared packages to the same instance at the same moment can leave one package out of `options.shared`. Both packages still reach the share scope.
+- A singleton is one object per share scope. Two hosts that load the same containers but do not join one share scope can each select a different provider.
+- Code that calls `sys.modules["importlib"].import_module("name")`, and a library outside the container that imports on the container's behalf, use the real import system. Only code that runs with the container's `__builtins__` gets the container's `importlib`.
+- `importlib.import_module(".name", __package__)` from remote code costs about 870 ns per call on Python 3.12, against about 590 ns before, because the call now goes through the container's `importlib`.
 - `importlib.metadata` is process-global. A bundled library that reads its own version from distribution metadata sees the host environment. tabulate 0.10 does, and reports `unknown`. `federation build` writes `__federation__.py` (container name, version, and each share's version and import mode) for code that needs to know what it bundled.
 - `federation build` rejects bundled distributions with native extensions. Share these packages as `import = "installed"`, normally as singletons.
-- One global lock serializes federation work, including network fetches during a load. A container's module body that starts a thread and waits for it to import federated code deadlocks, because the waiting thread holds the lock.
 - Remote code runs in the host process with full trust, as in JS Module Federation. Nothing sandboxes it.
 - A retained share has no explicit release API. Its container can live for the rest of the process. After a final release, pickles referring to the old qualified name cannot be loaded.
+- A scope released while one of its modules is executing fails that import with `ImportError`.
 - A rebuild is validated in a staging directory and then renamed into place with two renames. The output path is briefly absent between them. If the second rename fails, the previous output is restored.
 - Share layers, tree shaking, snapshots, preload assets and bridge hooks are not ported.
