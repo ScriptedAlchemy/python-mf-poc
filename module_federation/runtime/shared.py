@@ -26,11 +26,13 @@ from .share_utils import (
 from .types import (
     DEFAULT_SCOPE,
     CallFrom,
+    Factory,
     InitScope,
     InitToken,
     LoadShareExtraOptions,
     Loading,
     Shared,
+    ShareRequest,
     ShareInfos,
     ShareScope,
     ShareScopeMap,
@@ -81,7 +83,7 @@ class SharedHandler:
         )
 
     def _emit_after_load_share(
-        self, pkg_name: str, share_info: Shared | None, selected: Shared | None, load_context: Any
+        self, pkg_name: str, share_info: Shared | ShareRequest | None, selected: Shared | None, load_context: Any
     ) -> None:
         try:
             self.hooks.lifecycle.after_load_share.emit(
@@ -102,7 +104,7 @@ class SharedHandler:
     def _emit_error_load_share(
         self,
         pkg_name: str,
-        share_info: Shared | None,
+        share_info: Shared | ShareRequest | None,
         load_context: Any,
         error: BaseException | None = None,
         recovered: bool | None = None,
@@ -130,7 +132,7 @@ class SharedHandler:
                 info._provider = self.host._share_identity
         for pkg_name, infos in new_share_infos.items():
             for info in infos:
-                for sc in info.scope or []:
+                for sc in info.scope:
                     self.hooks.lifecycle.before_register_share.emit(
                         {"origin": self.host, "pkg_name": pkg_name, "shared": info}
                     )
@@ -155,7 +157,7 @@ class SharedHandler:
         host_name = host.options.name
         load_context = extra_options.context if extra_options else None
         share_options = get_target_shared_options(pkg_name, extra_options, host.options.shared)
-        share_options_res: Shared | None = share_options
+        share_options_res: Shared | ShareRequest | None = share_options
         try:
             for share_scope in share_options.scope or []:
                 self.initialize_sharing(share_scope, strategy=share_options.strategy, context=load_context)
@@ -185,34 +187,38 @@ class SharedHandler:
                 if registered is None and extra_options is not None and extra_options.custom_share_info is not None:
                     self._emit_error_load_share(pkg_name, resolved, load_context, recovered=True)
                     return False
-                target = registered if registered is not None else resolved
+                target = registered
+                if target is None and isinstance(resolved, Shared):
+                    target = resolved
                 published: list[Shared] = []
 
-                def acquire(target: Shared = target, published: list[Shared] = published) -> Any:
-                    factory = target.get()
+                def acquire(target: Shared | None = target, published: list[Shared] = published) -> Any:
+                    assert target is not None and target.get is not None
+                    acquired = target.get()
                     with federation_lock:
-                        target.lib = factory
+                        target.lib = acquired
                         target.loaded = True
                         add_use_in(target, host_name, host._share_identity)
                         # Complete the records that still own this acquisition across all scopes.
                         for record in published:
                             if record.loading is loading and js_falsy(record.lib):
-                                record.lib = factory
+                                record.lib = acquired
                                 record.loaded = True
-                    return factory
+                    return acquired
 
                 # Selection ran with the lock released, because a plugin can take part in it. JS has no
                 # await between selecting a record and claiming it, so claim only what is still selected.
                 with federation_lock:
                     if by_default and not is_default_share(self.share_scope_map, pkg_name, resolved, registered):
                         continue
-                    factory = loading = None
-                    if registered is not None and not js_falsy(target.lib):
-                        add_use_in(target, host_name, host._share_identity)
-                        factory = target.lib
-                    elif registered is not None and target.loading is not None and not target.loaded:
-                        loading = target.loading
-                    elif callable(target.get):
+                    factory: Factory | None = None
+                    loading: Loading | None = None
+                    if registered is not None and not js_falsy(registered.lib):
+                        add_use_in(registered, host_name, host._share_identity)
+                        factory = registered.lib
+                    elif registered is not None and registered.loading is not None and not registered.loaded:
+                        loading = registered.loading
+                    elif target is not None and callable(target.get):
                         loading = Loading(acquire)
                         self.set_shared(
                             pkg_name,
@@ -227,6 +233,7 @@ class SharedHandler:
             if factory is None and loading is None:
                 self._emit_error_load_share(pkg_name, resolved, load_context, recovered=True)
                 return False
+            assert target is not None
             if loading is not None:
                 factory = loading.result()
                 with federation_lock:
@@ -269,11 +276,11 @@ class SharedHandler:
 
             for name, infos in list(host.options.shared.items()):
                 for shared in infos:
-                    if share_scope_name not in (shared.scope or []):
+                    if share_scope_name not in shared.scope:
                         continue
                     versions = get_shared_versions(scope, name, create=True)
                     active = versions.get(shared.version)
-                    active_eager = bool(active and active.share_config and active.share_config.eager)
+                    active_eager = bool(active and active.share_config.eager)
                     # Upstream reads the incoming eager flag from a legacy top-level `shared.eager`
                     # that formatShare never sets, so an incoming share always counts as not eager.
                     incoming_eager = False
@@ -363,8 +370,7 @@ class SharedHandler:
     ) -> None:
         """Writes one provider record into each of its scopes. The caller holds the federation lock."""
         version = shared.version
-        scope = DEFAULT_SCOPE if shared.scope is None else shared.scope
-        for sc in scope if isinstance(scope, list) else [scope]:
+        for sc in shared.scope:
             scope_entry = self.share_scope_map.get(sc)
             if scope_entry is None:
                 scope_entry = self.share_scope_map[sc] = {}

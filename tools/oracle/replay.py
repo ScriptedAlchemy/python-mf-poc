@@ -82,7 +82,7 @@ class Adapter:
                 if entry["provide"]:
                     value = f"{definition['name']}/{pkg}@{entry['version']}"
                     share_kwargs["get"] = lambda value=value: (lambda: value)
-                built.append(t.Shared(**share_kwargs))
+                built.append(getattr(t, "ShareArgs", t.Shared)(**share_kwargs))
             shared[pkg] = built
         return self.mf.ModuleFederation(
             t.UserOptions(name=definition["name"], share_strategy=definition["shareStrategy"], shared=shared, remotes=[])

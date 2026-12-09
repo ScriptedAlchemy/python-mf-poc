@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from module_federation import LoadShareExtraOptions, ModuleFederation, Remote, Shared, create_instance
+from module_federation import LoadShareExtraOptions, ModuleFederation, Remote, ShareArgs, create_instance
 from module_federation.container.manifest import ManifestRemote, ManifestShared
 from support import InstanceContainer, StaticContainer, write_import_fixture
 
@@ -63,8 +63,8 @@ def test_force_removes_the_old_remotes_unused_shares_and_keeps_used_ones():
         {
             "name": "app1",
             "shared": {
-                "used": Shared(version="9.0.0", get=lambda: lambda: "used@9"),
-                "unused": Shared(version="9.0.0", get=lambda: lambda: "unused@9"),
+                "used": ShareArgs(version="9.0.0", get=lambda: lambda: "used@9"),
+                "unused": ShareArgs(version="9.0.0", get=lambda: lambda: "unused@9"),
             },
         }
     )
@@ -102,7 +102,7 @@ def _raw_container(remote, name):
 def test_an_empty_host_scope_is_shared_by_reference_not_replaced(strategy):
     # Held-out oracle s265: an existing but empty host scope must not be swapped for a new dict.
     zhost = ModuleFederation({"name": "zhost", "share_strategy": strategy})
-    r1 = ModuleFederation({"name": "r1", "shared": {"lib": Shared(version="2.0.0", get=lambda: lambda: "r1/lib@2.0.0")}})
+    r1 = ModuleFederation({"name": "r1", "shared": {"lib": ShareArgs(version="2.0.0", get=lambda: lambda: "r1/lib@2.0.0")}})
     r2 = ModuleFederation({"name": "r2"})
     for name, inst in (("r1", r1), ("r2", r2)):
         url = f"http://oracle/{name}/remoteEntry.js"

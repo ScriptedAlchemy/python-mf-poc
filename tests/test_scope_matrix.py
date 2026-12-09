@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from module_federation import LoadShareExtraOptions, ModuleFederation, Remote, Shared, create_instance
+from module_federation import LoadShareExtraOptions, ModuleFederation, Remote, ShareArgs, create_instance
 from module_federation.container import ContainerScope, ManifestRemote, ManifestShared, OwnedModule
 from module_federation.server import serve_in_thread
 from support import StaticContainer, spawn, write_import_fixture
@@ -121,7 +121,7 @@ def world(tmp_path):
         {
             "name": "host",
             "remotes": [Remote(name=n, entry=write_container(tmp_path, n, *spec)) for n, spec in REMOTES.items()],
-            "shared": {"mathutil": Shared(version="1.1.0", lib=lambda: host_math)},
+            "shared": {"mathutil": ShareArgs(version="1.1.0", lib=lambda: host_math)},
         }
     )
     widgets = {n: host.load_remote(f"{n}/widget") for n in "AB"}
@@ -563,7 +563,7 @@ def importlib_user(tmp_path):
         {
             "name": "host",
             "remotes": [Remote("user", str(entry))],
-            "shared": {"mathutil": Shared(version="1.1.0", lib=lambda: host_math)},
+            "shared": {"mathutil": ShareArgs(version="1.1.0", lib=lambda: host_math)},
         }
     )
     yield host.load_remote("user/widget")

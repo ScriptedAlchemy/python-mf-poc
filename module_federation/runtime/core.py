@@ -22,7 +22,7 @@ from .types import (
     PreloadRemoteArgs,
     Remote,
     RemoteEntryExports,
-    Shared,
+    ShareArgs,
     ShareScope,
     ShareScopeMap,
     ShareStrategy,
@@ -154,7 +154,7 @@ class ModuleFederation:
     def register_remotes(self, remotes: list[Remote], force: bool = False) -> None:
         self.remote_handler.register_remotes(remotes, force=force)
 
-    def register_shared(self, shared: dict[str, Shared | list[Shared]]) -> None:
+    def register_shared(self, shared: dict[str, ShareArgs | list[ShareArgs]]) -> None:
         additions = format_share_configs(as_user_options({"name": self.name, "shared": shared}))
         self.shared_handler.register_shared(self.name, additions)
         with federation_lock:

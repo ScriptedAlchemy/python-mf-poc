@@ -26,7 +26,8 @@ from ..runtime.types import (
     Remote,
     RemoteEntryInitOptions,
     RemoteInfo,
-    Shared,
+    ShareArgs,
+    ShareOverride,
     ShareScope,
     SharedGetter,
     UserOptions,
@@ -46,13 +47,13 @@ class Container:
         self._consumed: dict[str, ModuleType] = {}
         self._init_tokens: dict[str, InitToken] = {}
         self._providers: dict[str, SharedGetter] = {}
-        provided: dict[str, Shared] = {}
+        provided: dict[str, ShareArgs] = {}
         for share in manifest.shared:
             provider = self._provider(share)
             if provider is not None:
                 version, getter = provider
                 self._providers[share.name] = getter
-                provided[share.name] = Shared(
+                provided[share.name] = ShareArgs(
                     version=version, get=getter, share_config=share.share_config(), scope=share.share_scope
                 )
         options = UserOptions(
@@ -168,7 +169,7 @@ class Container:
         config = share.share_config()
         if getter is None:
             config.setdefault("required_version", False)
-        custom = {
+        custom: ShareOverride = {
             "scope": share.share_scope if isinstance(share.share_scope, list) else [share.share_scope],
             "share_config": config,
             "strategy": self.instance.options.share_strategy,

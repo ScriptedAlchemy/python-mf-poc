@@ -11,7 +11,7 @@ import time
 
 import pytest
 
-from module_federation import LoadShareExtraOptions, ModuleFederation, Shared
+from module_federation import LoadShareExtraOptions, ModuleFederation, ShareArgs
 from module_federation.runtime.types import ShareConfig
 from support import Calls, StaticContainer, in_threads
 
@@ -23,7 +23,7 @@ def host(strategy, singleton, get, name="sharing-concurrency-host"):
         {
             "name": name,
             "share_strategy": strategy,
-            "shared": {"pkg": Shared(version="1.0.0", get=get, share_config={"singleton": singleton, "required_version": False})},
+            "shared": {"pkg": ShareArgs(version="1.0.0", get=get, share_config={"singleton": singleton, "required_version": False})},
         }
     )
 
@@ -121,7 +121,7 @@ def test_the_selected_v1_survives_another_host_consuming_v2(strategy, singleton)
     federation = host(strategy, singleton, get_v1)
     first = federation.load_share("pkg")
     peer = ModuleFederation(
-        {"name": "sharing-concurrency-peer", "share_strategy": strategy, "shared": {"pkg": Shared(version="2.0.0", get=get_v2, share_config={"required_version": False})}}
+        {"name": "sharing-concurrency-peer", "share_strategy": strategy, "shared": {"pkg": ShareArgs(version="2.0.0", get=get_v2, share_config={"required_version": False})}}
     )
     peer.init_share_scope_map("default", federation.share_scope_map["default"])
     peer.initialize_sharing("default")
@@ -190,7 +190,7 @@ def test_concurrent_module_init_runs_container_init_once():
 
 
 def test_share_config_dataclass_is_accepted():
-    federation = ModuleFederation({"name": "h", "shared": {"pkg": Shared(version="1.0.0", get=lambda: lambda: 1, share_config=ShareConfig(singleton=True))}})
+    federation = ModuleFederation({"name": "h", "shared": {"pkg": ShareArgs(version="1.0.0", get=lambda: lambda: 1, share_config=ShareConfig(singleton=True))}})
     assert federation.options.shared["pkg"][0].share_config.required_version == "^1.0.0"
 
 
@@ -214,7 +214,7 @@ def test_overlapping_option_updates_keep_both_shared_packages(left, right):
     })
 
     def update(method, package):
-        shared = {package: Shared(version="1.0.0", lib=lambda: package)}
+        shared = {package: ShareArgs(version="1.0.0", lib=lambda: package)}
         if method == "init_options":
             instance.init_options({"name": "host", "shared": shared})
         else:

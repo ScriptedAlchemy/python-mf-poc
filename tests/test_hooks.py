@@ -113,7 +113,7 @@ def test_every_hook_payload_matches_the_typed_contract(tmp_path):
 
     import pytest
 
-    from module_federation import FederationError, FederationRuntimePlugin, Shared, create_instance
+    from module_federation import FederationError, FederationRuntimePlugin, ShareArgs, create_instance
     from module_federation.build import build_project
     from module_federation.server import serve_in_thread
 
@@ -152,7 +152,7 @@ def test_every_hook_payload_matches_the_typed_contract(tmp_path):
             "name": "host",
             "share_strategy": "loaded-first",
             "remotes": [Remote("remote", f"{base}mf-manifest.json"), Remote("broken", f"{base}bad.json")],
-            "shared": {"sample": Shared(version="1.0.0", get=lambda: lambda: "shared")},
+            "shared": {"sample": ShareArgs(version="1.0.0", get=lambda: lambda: "shared")},
         })
         host.preload_remote(["remote"])
         assert host.load_remote("remote/value").value == "iniconfig"

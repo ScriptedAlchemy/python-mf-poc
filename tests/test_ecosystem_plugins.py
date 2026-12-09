@@ -166,14 +166,14 @@ def test_observability_correlates_http_load_phases_and_reports_failures(remote_h
 
 
 def test_observability_records_share_resolution_and_remote_recovery(remote_http):
-    from module_federation import Shared
+    from module_federation import ShareArgs
     from module_federation.plugins import observability
 
     start, _, _, _, _ = remote_http
     events = []
     host = create_instance({
         "name": "consumer", "share_strategy": "loaded-first",
-        "shared": {"sample": Shared(version="1.0.0", get=lambda: lambda: 23)},
+        "shared": {"sample": ShareArgs(version="1.0.0", get=lambda: lambda: 23)},
         "remotes": [Remote("demo", start() + "/mf-manifest.json")],
         "plugins": [
             observability({"on_event": events.append}),

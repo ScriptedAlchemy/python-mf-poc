@@ -15,7 +15,10 @@ from .semver import js_number, satisfy
 from .types import (
     DEFAULT_SCOPE,
     LoadShareExtraOptions,
+    ShareArgs,
     Shared,
+    ShareOverride,
+    ShareRequest,
     ShareConfig,
     ShareInfos,
     ShareScope,
@@ -58,7 +61,7 @@ def array_options(value: Any) -> list[Any]:
     return value if isinstance(value, list) else [value]
 
 
-def format_share(share_args: Shared, from_: str, name: str, share_strategy: ShareStrategy | None) -> Shared:
+def format_share(share_args: ShareArgs, from_: str, name: str, share_strategy: ShareStrategy | None) -> Shared:
     if share_args.get is not None:
         get = share_args.get
     elif share_args.lib is not None:
@@ -79,19 +82,20 @@ def format_share(share_args: Shared, from_: str, name: str, share_strategy: Shar
     }
     config.update(as_shared_config(share_args.share_config))
     scope = share_args.scope
-    formatted = copy.copy(share_args)
-    formatted.from_ = share_args.from_ or from_
-    formatted.share_config = ShareConfig(**config)
-    formatted.get = get
-    formatted.loaded = True if (share_args.loaded or share_args.lib is not None) else None
-    formatted.version = share_args.version if share_args.version is not None else "0"
-    formatted.scope = list(scope) if isinstance(scope, list) else [DEFAULT_SCOPE if scope is None else scope]
     strategy = share_args.strategy if share_args.strategy is not None else share_strategy
-    formatted.strategy = "version-first" if js_falsy(strategy) else strategy
-    formatted.use_in = list(share_args.use_in)
-    formatted._consumers = {}
-    formatted.deps = list(share_args.deps)
-    return formatted
+    return Shared(
+        from_=share_args.from_ or from_,
+        share_config=ShareConfig(**config),
+        get=get,
+        lib=share_args.lib,
+        loaded=True if (share_args.loaded or share_args.lib is not None) else None,
+        loading=share_args.loading,
+        version=share_args.version if share_args.version is not None else "0",
+        scope=list(scope) if isinstance(scope, list) else [DEFAULT_SCOPE if scope is None else scope],
+        strategy=strategy or "version-first",
+        use_in=list(share_args.use_in),
+        deps=list(share_args.deps),
+    )
 
 
 def format_share_configs(options: UserOptions) -> ShareInfos:
@@ -183,7 +187,7 @@ def find_singleton_version_order_by_loaded(versions: Mapping[str, Shared]) -> An
 
 
 def _first_versions(
-    share_scope_map: ShareScopeMap, pkg_name: str, share_info: Shared
+    share_scope_map: ShareScopeMap, pkg_name: str, share_info: Shared | ShareRequest
 ) -> tuple[str, dict[str, Shared], Any] | None:
     """The first of the share's scopes that has the package, with its preferred version. The caller holds the lock."""
     scope = DEFAULT_SCOPE if share_info.scope is None else share_info.scope
@@ -201,18 +205,19 @@ def _first_versions(
 
 
 def _default_share(
-    share_scope_map: ShareScopeMap, sc: str, pkg_name: str, share_info: Shared, versions: dict[str, Shared], max_version: Any
+    share_scope_map: ShareScopeMap, sc: str, pkg_name: str, share_info: Shared | ShareRequest, versions: dict[str, Shared], max_version: Any
 ) -> Shared | None:
     """What the default resolver selects, before its singleton version check. The caller holds the lock."""
     shared = share_scope_map[sc][pkg_name].get(max_version)
     config = share_info.share_config
+    assert config is not None
     required = config.required_version
     if config.singleton or required is False or required == "*" or satisfy(max_version, required):
         return shared
     return next((versions[key] for key in js_keys(versions) if satisfy(key, required)), None)
 
 
-def is_default_share(share_scope_map: ShareScopeMap, pkg_name: str, share_info: Shared, shared: Shared | None) -> bool:
+def is_default_share(share_scope_map: ShareScopeMap, pkg_name: str, share_info: Shared | ShareRequest, shared: Shared | None) -> bool:
     """Whether default resolution selects ``shared`` right now. The caller holds the lock."""
     found = _first_versions(share_scope_map, pkg_name, share_info)
     if found is None:
@@ -223,7 +228,7 @@ def is_default_share(share_scope_map: ShareScopeMap, pkg_name: str, share_info: 
 def get_registered_share(
     local_share_scope_map: ShareScopeMap | None,
     pkg_name: str,
-    share_info: Shared,
+    share_info: Shared | ShareRequest,
     resolve_share: SyncWaterfallHook,
     load_context: dict[str, Any] | None = None,
 ) -> tuple[Shared | None, bool]:
@@ -239,6 +244,7 @@ def get_registered_share(
         return None, True
     sc, versions, max_version = found
     share_config = share_info.share_config
+    assert share_config is not None
     required = share_config.required_version
     defaults: list[Shared | None] = []
 
@@ -271,24 +277,27 @@ def get_registered_share(
     return shared, bool(defaults) and defaults[-1] is shared
 
 
-def _merge_custom(base: Shared | None, custom: Mapping[str, Any] | None) -> Shared:
-    """The JS deep merge in getTargetSharedOptions: a new object, nested config merged, arrays by reference."""
-    out = copy.copy(base) if base is not None else Shared()
-    for key, value in (custom or {}).items():
-        if value is None:
-            continue
-        if key == "share_config":
-            merged = as_shared_config(out.share_config) if out.share_config is not None else {}
-            merged.update(as_shared_config(value))
+def _merge_custom(base: Shared | None, custom: ShareOverride | None) -> Shared | ShareRequest:
+    if base is not None and not custom:
+        return copy.copy(base)
+    out = ShareRequest()
+    if base is not None:
+        vars(out).update(vars(base))
+    if custom:
+        config = custom.get("share_config")
+        if config is not None:
+            merged = as_shared_config(out.share_config)
+            merged.update(as_shared_config(config))
             out.share_config = ShareConfig(**merged)
-        else:
-            setattr(out, key, value)
+        for key, value in custom.items():
+            if key != "share_config" and value is not None:
+                setattr(out, key, value)
     return out
 
 
 def get_target_shared_options(
     pkg_name: str, extra_options: LoadShareExtraOptions | None, share_infos: ShareInfos
-) -> Shared:
+) -> Shared | ShareRequest:
     def default_resolver(shared_options: list[Shared] | None) -> Shared | None:
         if shared_options is None:
             return None
@@ -305,7 +314,5 @@ def get_target_shared_options(
 
 def add_use_in(shared: Shared, from_: str, consumer: object) -> None:
     shared._consumers[consumer] = from_
-    if shared.use_in is None:
-        shared.use_in = []
     if from_ not in shared.use_in:
         shared.use_in.append(from_)
