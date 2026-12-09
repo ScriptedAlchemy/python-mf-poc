@@ -18,7 +18,8 @@ from pathlib import Path
 import pytest
 
 from module_federation import LoadShareExtraOptions, Remote, Shared, create_instance
-from module_federation.container import Manifest, ManifestShared, OwnedModule
+from module_federation.container import Manifest, ManifestRemote, ManifestShared, OwnedModule
+from module_federation.server import serve_in_thread
 
 try:
     compile("lazy import json", "<probe>", "exec")
@@ -310,3 +311,82 @@ def test_additional_scope_initialization_dispatches_to_a_remote_with_an_array_sc
 
     host.load_remote("parent/slow")
     assert set(host.share_scope_map["extra"]["mathutil"]) == {"1.0.0", "2.0.0"}
+
+
+def write_import_fixture(root, files, exposes, *, name, remotes=()):
+    modules = {}
+    root.mkdir()
+    for file, source in files.items():
+        path = root / file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source)
+        module = file.removesuffix(".py").replace("/", ".")
+        package = module.endswith(".__init__")
+        module = module.removesuffix(".__init__")
+        modules[module] = OwnedModule(module, file, package)
+    manifest = Manifest(name, name, "1.0.0", "version-first", "default", exposes, [], list(remotes), modules)
+    path = root / "mf-manifest.json"
+    path.write_text(json.dumps(manifest.to_json()))
+    return path
+
+
+def test_dotted_remote_import_walks_unexposed_parents(tmp_path):
+    entry = write_import_fixture(tmp_path / "leaf", {"leaf.py": "VALUE = 7"}, {"./one/two": "leaf"}, name="leaf")
+    client = write_import_fixture(
+        tmp_path / "client",
+        {"widget.py": "import json.one.two\nimport json.one.two as leaf\nVALUE = json.one.two.VALUE\nSAME = leaf is json.one.two"},
+        {"./widget": "widget"},
+        name="client",
+        remotes=[ManifestRemote("leaf", str(entry), alias="json")],
+    )
+    host = create_instance({"name": "host", "remotes": [Remote("client", str(client))]})
+    widget = host.load_remote("client/widget")
+    assert widget.VALUE == 7 and widget.SAME
+
+
+@pytest.mark.parametrize("over_http", [False, True])
+def test_remote_entry_is_resolved_relative_to_its_manifest(tmp_path, over_http):
+    write_import_fixture(tmp_path / "dependency", {"leaf.py": "VALUE = 7"}, {"./leaf": "leaf"}, name="dependency")
+    entry = write_import_fixture(
+        tmp_path / "client",
+        {"widget.py": "from dependency.leaf import VALUE"},
+        {"./widget": "widget"},
+        name="client",
+        remotes=[ManifestRemote("dependency", "../dependency/mf-manifest.json")],
+    )
+    server = None
+    try:
+        if over_http:
+            server, base = serve_in_thread(tmp_path)
+            location = base + entry.relative_to(tmp_path).as_posix()
+        else:
+            location = str(entry)
+        host = create_instance({"name": "host", "remotes": [Remote("client", location)]})
+        assert host.load_remote("client/widget").VALUE == 7
+    finally:
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+
+
+def test_qualified_dotted_import_traverses_the_root_package(world):
+    _, widgets, _ = world
+    widget = widgets["A"]
+    namespace = {}
+    exec(f"import {widget.__name__}\nresult = {widget.__name__}", namespace)
+    assert namespace["result"] is widget
+
+
+def test_local_star_import_loads_a_submodule_listed_in_all(tmp_path):
+    entry = write_import_fixture(
+        tmp_path / "stars",
+        {
+            "widget.py": "from pkg import *\nVALUE = leaf.VALUE",
+            "pkg/__init__.py": "__all__ = ['leaf']",
+            "pkg/leaf.py": "VALUE = 7",
+        },
+        {"./widget": "widget"},
+        name="stars",
+    )
+    host = create_instance({"name": "host", "remotes": [Remote("stars", str(entry))]})
+    assert host.load_remote("stars/widget").VALUE == 7
