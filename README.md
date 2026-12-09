@@ -218,7 +218,7 @@ FederationError: [ Federation Runtime ]: Version 2.14.4 from catalog of shared s
 - A library with C extensions cannot be bundled. Share it as `import = "installed"`, normally as a singleton.
 - One process-wide lock serializes federation work, including fetches during a load.
 - Remote code runs with full trust in the host process, as in JS Module Federation.
-- Rebuilding into a nonempty output uses atomic directory exchange on supported macOS and Linux filesystems.
+- A rebuild is validated in a staging directory and then renamed into place. The output path is briefly absent during the two renames, so a request to `federation serve` in that instant can get a 404.
 
 [Design and findings](docs/findings.md#limitations) explains each one.
 

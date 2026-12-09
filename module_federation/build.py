@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import ctypes
 import fnmatch
 import importlib.metadata
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -135,20 +133,16 @@ def _check_output(dist: Path) -> None:
 
 
 def _publish_output(stage: Path, dist: Path) -> None:
-    if not dist.exists() or not any(dist.iterdir()):
+    if not dist.exists():
         stage.replace(dist)
         return
-
-    # Moving the old directory out first would leave the serving path missing.
-    libc = ctypes.CDLL(None, use_errno=True)
-    if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
-        result = libc.renamex_np(os.fsencode(stage), os.fsencode(dist), 2)  # RENAME_SWAP
-    elif sys.platform == "linux" and hasattr(libc, "renameat2"):
-        result = libc.renameat2(-100, os.fsencode(stage), -100, os.fsencode(dist), 2)  # AT_FDCWD, RENAME_EXCHANGE
-    else:
-        raise BuildError(f"Atomic replacement is unavailable for {dist}. Choose an empty output directory.")
-    if result != 0:
-        raise BuildError(f"Cannot replace federation build at {dist}: {os.strerror(ctypes.get_errno())}")
+    previous = stage.with_name("previous")
+    dist.replace(previous)
+    try:
+        stage.replace(dist)
+    except OSError:
+        previous.replace(dist)
+        raise
 
 
 def build(config: FederationConfig, out: Path | None = None, remotes: dict[str, str] | None = None) -> Path:

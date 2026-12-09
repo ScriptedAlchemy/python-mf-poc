@@ -92,5 +92,5 @@ A container consumes the way `consumes.ts` does. It asks the share scope with it
 - One global lock serializes federation work, including network fetches during a load. A container's module body that starts a thread and waits for it to import federated code deadlocks, because the waiting thread holds the lock.
 - Remote code runs in the host process with full trust, as in JS Module Federation. Nothing sandboxes it.
 - A retained share has no explicit release API. Its container can live for the rest of the process. After a final release, pickles referring to the old qualified name cannot be loaded.
-- Replacing a nonempty build output requires atomic directory exchange. The builder uses that operation on supported macOS and Linux filesystems.
+- A rebuild is validated in a staging directory and then renamed into place with two renames. The output path is briefly absent between them. If the second rename fails, the previous output is restored.
 - Share layers, tree shaking, snapshots, preload assets and bridge hooks are not ported.
