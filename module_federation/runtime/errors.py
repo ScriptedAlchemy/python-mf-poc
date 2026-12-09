@@ -71,12 +71,11 @@ def short_error_msg(code: str, args: dict[str, Any] | None = None, original: str
     return "\n".join(lines)
 
 
-def error(msg: str | BaseException, code: str | None = None) -> NoReturn:
-    if isinstance(msg, FederationError):
-        raise msg
+def error(msg: str | BaseException) -> NoReturn:
+    """JS ``error()``: an Error is rethrown as the same object, a string becomes a FederationError."""
     if isinstance(msg, BaseException):
-        raise FederationError(f"{LOG_CATEGORY}: {msg}") from msg
-    raise FederationError(f"{LOG_CATEGORY}: {msg}", code)
+        raise msg
+    raise FederationError(f"{LOG_CATEGORY}: {msg}")
 
 
 def coded_error(code: str, args: dict[str, Any] | None = None, original: str | None = None) -> NoReturn:

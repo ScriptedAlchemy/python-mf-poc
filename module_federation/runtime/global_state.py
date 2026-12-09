@@ -24,19 +24,22 @@ class Federation:
     instances: list[ModuleFederation] = field(default_factory=list)
     share: dict[str, ShareScopeMap] = field(default_factory=dict)
 
+    def clear(self) -> None:
+        self.global_plugins.clear()
+        self.instances.clear()
+        self.share.clear()
+
 
 FEDERATION = Federation()
 
 # __GLOBAL_LOADING_REMOTE_ENTRY__: one entry load per (remote name, entry), shared by every instance.
-global_loading: dict[str, Loading] = {}
+GLOBAL_LOADING: dict[str, Loading] = {}
 
 
 def reset_federation_global_info() -> None:
     with federation_lock:
-        FEDERATION.global_plugins.clear()
-        FEDERATION.instances.clear()
-        FEDERATION.share.clear()
-        global_loading.clear()
+        FEDERATION.clear()
+        GLOBAL_LOADING.clear()
 
 
 def set_global_federation_instance(instance: ModuleFederation) -> None:
@@ -44,7 +47,7 @@ def set_global_federation_instance(instance: ModuleFederation) -> None:
 
 
 def register_global_plugins(plugins: list[Any]) -> None:
-    from .plugin import plugin_name
+    from .hooks import plugin_name
 
     for plugin in plugins:
         if any(plugin_name(p) == plugin_name(plugin) for p in FEDERATION.global_plugins):
