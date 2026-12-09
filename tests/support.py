@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Callable
 from typing import Any
 
@@ -69,3 +70,25 @@ class WarningCount(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         self.messages.append(record.getMessage())
+
+
+def in_threads(*fns: Callable[[], Any], timeout: float = 10) -> list[tuple[str, Any]]:
+    """Runs each callable on its own thread and returns ``("ok", value)`` or ``("error", exc)`` for each.
+
+    A callable still running at the timeout fails the test, so a deadlock is a failure and not a hang.
+    """
+    outcomes: list[Any] = [None] * len(fns)
+
+    def run(index: int, fn: Callable[[], Any]) -> None:
+        try:
+            outcomes[index] = ("ok", fn())
+        except BaseException as exc:  # noqa: BLE001 - the outcome is the assertion
+            outcomes[index] = ("error", exc)
+
+    threads = [threading.Thread(target=run, args=item, daemon=True) for item in enumerate(fns)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout)
+    assert not any(thread.is_alive() for thread in threads), "a thread is still blocked"
+    return outcomes

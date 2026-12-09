@@ -4,6 +4,7 @@ import pytest
 
 from module_federation.runtime.errors import FederationError
 from module_federation.runtime.types import Loading
+from support import in_threads
 
 
 def test_loading_runs_once_and_keeps_value():
@@ -35,25 +36,6 @@ def test_loading_reentry_is_a_federation_error():
     holder["loading"] = Loading(lambda: holder["loading"].result())
     with pytest.raises(FederationError):
         holder["loading"].result()
-
-
-def in_threads(*fns, timeout=5):
-    """Runs each callable on its own thread; a callable still running at the timeout fails the test."""
-    outcomes = [None] * len(fns)
-
-    def run(index, fn):
-        try:
-            outcomes[index] = ("ok", fn())
-        except BaseException as exc:  # noqa: BLE001 - the outcome is the assertion
-            outcomes[index] = ("error", exc)
-
-    threads = [threading.Thread(target=run, args=item, daemon=True) for item in enumerate(fns)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout)
-    assert not any(thread.is_alive() for thread in threads), "a thread is still blocked"
-    return outcomes
 
 
 @pytest.mark.parametrize("fails", [False, True])
