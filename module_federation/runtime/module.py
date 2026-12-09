@@ -1,0 +1,394 @@
+"""Port of runtime-core src/module/index.ts and src/utils/load.ts (entry loading)."""
+
+from __future__ import annotations
+
+import importlib
+import weakref
+from typing import TYPE_CHECKING, Any
+
+from .errors import (
+    RUNTIME_001,
+    RUNTIME_002,
+    RUNTIME_003,
+    RUNTIME_008,
+    RUNTIME_014,
+    RUNTIME_015,
+    FederationError,
+    assert_,
+    coded_error,
+)
+from .global_state import GLOBAL_LOADING
+from .types import (
+    DEFAULT_REMOTE_TYPE,
+    DEFAULT_SCOPE,
+    InitScope,
+    Loading,
+    Remote,
+    RemoteEntryExports,
+    RemoteEntryInitOptions,
+    RemoteInfo,
+    ShareScope,
+    ShareScopeMap,
+)
+
+if TYPE_CHECKING:
+    from .core import ModuleFederation
+
+_loading_origins: weakref.WeakKeyDictionary[Loading, Any] = weakref.WeakKeyDictionary()
+
+
+def compose_remote_request_id(remote_name: str, expose: str | None = None) -> str:
+    if not expose or expose == ".":
+        return remote_name
+    return f"{remote_name}/{expose[2:] if expose.startswith('./') else expose}"
+
+
+def get_remote_info(remote: Remote) -> RemoteInfo:
+    return RemoteInfo(
+        name=remote.name,
+        entry=remote.entry or "",
+        type=remote.type or DEFAULT_REMOTE_TYPE,
+        share_scope=remote.share_scope or DEFAULT_SCOPE,
+        alias=remote.alias,
+        version=remote.version,
+    )
+
+
+def get_remote_entry_unique_key(remote_info: RemoteInfo) -> str:
+    entry = remote_info.entry
+    return f"{remote_info.name}:{entry if isinstance(entry, str) else f'<object {id(entry):#x}>'}"
+
+
+def _entry_error_args(remote_info: RemoteInfo) -> dict[str, Any]:
+    entry = remote_info.entry
+    return {
+        "remoteName": remote_info.name,
+        "remoteEntryUrl": entry if isinstance(entry, str) else repr(entry),
+        "remoteEntryKey": remote_info.name,
+    }
+
+
+def _load_module_entry(remote_info: RemoteInfo) -> RemoteEntryExports:
+    """``type="module"``: the entry is an object with init/get, or a ``pkg.mod:attr`` reference."""
+    entry = remote_info.entry
+    if not isinstance(entry, str):
+        return entry
+    module_name, _, attr = entry.partition(":")
+    try:
+        target: Any = importlib.import_module(module_name)
+        for part in filter(None, attr.split(".")):
+            target = getattr(target, part)
+    except (ImportError, AttributeError) as exc:
+        coded_error(RUNTIME_001, _entry_error_args(remote_info), f"{type(exc).__name__}: {exc}")
+    return target
+
+
+def _load_entry(origin: ModuleFederation, remote_info: RemoteInfo, resource_context: Any, in_error_handling: bool) -> Any:
+    loader_hook = origin.loader_hook.lifecycle
+    try:
+        res = origin.remote_handler.hooks.lifecycle.load_entry.emit(
+            {
+                "origin": origin,
+                "loader_hook": origin.loader_hook,
+                "remote_info": remote_info,
+                "remote_entry_exports": None,
+                "resource_context": resource_context,
+            }
+        )
+        if not res:
+            if remote_info.type != "module":
+                coded_error(
+                    RUNTIME_001,
+                    _entry_error_args(remote_info),
+                    f'No load_entry plugin loaded a remote of type "{remote_info.type}".',
+                )
+            res = _load_module_entry(remote_info)
+        loader_hook.after_load_entry.emit(
+            {"origin": origin, "remote_info": remote_info, "remote_entry_exports": res, "resource_context": resource_context}
+        )
+        return res
+    except Exception as load_error:
+        # JS retries script load errors (RUNTIME-008). A Python entry's network
+        # failures are manifest (RUNTIME-003) or source (RUNTIME-008) fetches.
+        is_load_error = isinstance(load_error, FederationError) and load_error.code in (RUNTIME_003, RUNTIME_008)
+        if is_load_error and not in_error_handling:
+            recovered = loader_hook.load_entry_error.emit(
+                {
+                    "get_remote_entry": lambda **kw: get_remote_entry(**kw, _in_error_handling=True),
+                    "origin": origin,
+                    "remote_info": remote_info,
+                    "remote_entry_exports": None,
+                    "global_loading": GLOBAL_LOADING,
+                    "unique_key": get_remote_entry_unique_key(remote_info),
+                }
+            )
+            if recovered:
+                loader_hook.after_load_entry.emit(
+                    {
+                        "origin": origin,
+                        "remote_info": remote_info,
+                        "remote_entry_exports": recovered,
+                        "resource_context": resource_context,
+                        "error": load_error,
+                        "recovered": True,
+                    }
+                )
+                return recovered
+        loader_hook.after_load_entry.emit(
+            {"origin": origin, "remote_info": remote_info, "resource_context": resource_context, "error": load_error}
+        )
+        raise
+
+
+def get_remote_entry(
+    origin: ModuleFederation,
+    remote_info: RemoteInfo,
+    remote_entry_exports: RemoteEntryExports | None = None,
+    resource_context: Any = None,
+    _in_error_handling: bool = False,
+) -> RemoteEntryExports:
+    """One load per (remote name, entry) for the whole process, like ``globalLoading``."""
+    if remote_entry_exports:
+        origin.loader_hook.lifecycle.after_load_entry.emit(
+            {
+                "origin": origin,
+                "remote_info": remote_info,
+                "remote_entry_exports": remote_entry_exports,
+                "resource_context": resource_context,
+                "cached": True,
+            }
+        )
+        return remote_entry_exports
+
+    key = get_remote_entry_unique_key(remote_info)
+    loading = GLOBAL_LOADING.get(key)
+    if loading is None:
+        loading = Loading(lambda: _load_entry(origin, remote_info, resource_context, _in_error_handling))
+        GLOBAL_LOADING[key] = loading
+        _loading_origins[loading] = origin
+        try:
+            return loading.result()
+        except BaseException:
+            # A rejected load is dropped so a later call can retry; only this
+            # attempt's own record is removed, never a newer one.
+            if GLOBAL_LOADING.get(key) is loading:
+                del GLOBAL_LOADING[key]
+            raise
+
+    if _loading_origins.get(loading) is origin:
+        return loading.result()
+    try:
+        result = loading.result()
+    except BaseException as load_error:
+        origin.loader_hook.lifecycle.after_load_entry.emit(
+            {"origin": origin, "remote_info": remote_info, "resource_context": resource_context, "error": load_error}
+        )
+        raise
+    origin.loader_hook.lifecycle.after_load_entry.emit(
+        {"origin": origin, "remote_info": remote_info, "remote_entry_exports": result, "resource_context": resource_context}
+    )
+    return result
+
+
+def create_remote_entry_init_options(
+    remote_info: RemoteInfo, host_share_scope_map: ShareScopeMap, raw_init_scope: InitScope | None = None
+) -> tuple[RemoteEntryInitOptions, ShareScope, InitScope]:
+    share_scope = remote_info.share_scope
+    keys = list(share_scope) if isinstance(share_scope, list) else [share_scope]
+    if not keys:
+        keys.append(DEFAULT_SCOPE)
+    for key in keys:
+        if not host_share_scope_map.get(key):
+            host_share_scope_map[key] = {}
+    options = RemoteEntryInitOptions(
+        version=remote_info.version or "",
+        share_scope_keys=keys if isinstance(share_scope, list) else (share_scope or DEFAULT_SCOPE),
+        share_scope_map=host_share_scope_map,
+    )
+    return options, host_share_scope_map[keys[0]], raw_init_scope if raw_init_scope is not None else []
+
+
+class Module:
+    def __init__(self, remote_info: RemoteInfo, host: ModuleFederation) -> None:
+        self.remote_info = remote_info
+        self.host = host
+        self.inited = False
+        self.initing = False
+        self.remote_entry_exports: RemoteEntryExports | None = None
+        self.lib: RemoteEntryExports | None = None
+
+    def get_entry(self, expose: str | None = None, resource_context: Any = None) -> RemoteEntryExports:
+        context = resource_context or {
+            "initiator": "loadRemote",
+            "id": compose_remote_request_id(self.remote_info.name, expose),
+            "resource_type": "remoteEntry",
+            "url": self.remote_info.entry,
+            "expose": expose,
+        }
+        entry = get_remote_entry(
+            origin=self.host,
+            remote_info=self.remote_info,
+            remote_entry_exports=self.remote_entry_exports,
+            resource_context=context,
+        )
+        assert_(entry, f"remoteEntryExports is undefined \n {self.remote_info}")
+        self.remote_entry_exports = entry
+        return entry
+
+    def init(
+        self,
+        id: str | None = None,
+        raw_init_scope: InitScope | None = None,
+        expose: str | None = None,
+        resource_context: Any = None,
+    ) -> RemoteEntryExports:
+        """Runs the container's ``init`` once. Callers wait on the federation lock
+        instead of an init promise; a re-entrant call sees the init as cached."""
+        loader = self.host.loader_hook.lifecycle
+        entry = self.get_entry(expose, resource_context)
+        if self.inited or self.initing:
+            loader.after_init_remote.emit(
+                {"id": id, "remote_info": self.remote_info, "remote_entry_exports": entry, "cached": True, "origin": self.host}
+            )
+            return entry
+
+        self.initing = True
+        try:
+            loader.before_init_remote.emit({"id": id, "remote_info": self.remote_info, "origin": self.host})
+            init_options, share_scope, init_scope = create_remote_entry_init_options(
+                self.remote_info, self.host.share_scope_map, raw_init_scope
+            )
+            container_options = self.host.hooks.lifecycle.before_init_container.emit(
+                {
+                    "share_scope": share_scope,
+                    "remote_entry_init_options": init_options,
+                    "init_scope": init_scope,
+                    "remote_info": self.remote_info,
+                    "origin": self.host,
+                }
+            )
+            error_args = {
+                "hostName": self.host.name,
+                "remoteName": self.remote_info.name,
+                "remoteEntryUrl": _entry_error_args(self.remote_info)["remoteEntryUrl"],
+                "remoteEntryKey": self.remote_info.name,
+            }
+            if not callable(getattr(entry, "init", None)):
+                coded_error(RUNTIME_002, error_args)
+            try:
+                entry.init(
+                    container_options["share_scope"],
+                    container_options["init_scope"],
+                    container_options["remote_entry_init_options"],
+                )
+            except Exception as init_error:
+                try:
+                    coded_error(
+                        RUNTIME_015,
+                        {**error_args, "shareScope": self.remote_info.share_scope},
+                        f"{type(init_error).__name__}: {init_error}",
+                    )
+                except FederationError as wrapped:
+                    raise wrapped from init_error
+            self.host.hooks.lifecycle.init_container.emit(
+                {**container_options, "id": id, "remote_entry_exports": entry}
+            )
+            self.inited = True
+        except Exception as init_error:
+            loader.after_init_remote.emit(
+                {
+                    "id": id,
+                    "remote_info": self.remote_info,
+                    "remote_entry_exports": entry,
+                    "error": init_error,
+                    "origin": self.host,
+                }
+            )
+            raise
+        finally:
+            self.initing = False
+        loader.after_init_remote.emit(
+            {"id": id, "remote_info": self.remote_info, "remote_entry_exports": entry, "origin": self.host}
+        )
+        return entry
+
+    def get(self, id: str, expose: str, load_factory: bool = True) -> Any:
+        loader = self.host.loader_hook.lifecycle
+        entry = self.init(id, None, expose)
+        self.lib = entry
+        loader.before_get_expose.emit(
+            {"id": id, "expose": expose, "module_info": self.remote_info, "remote_entry_exports": entry, "origin": self.host}
+        )
+        try:
+            hook_factory = loader.get_module_factory.emit(
+                {"remote_entry_exports": entry, "expose": expose, "module_info": self.remote_info}
+            )
+            factory = hook_factory if callable(hook_factory) else None
+            if not factory:
+                factory = entry.get(expose)
+            if not factory:
+                exposes = getattr(entry, "exposes", None)
+                coded_error(
+                    RUNTIME_014,
+                    {
+                        "hostName": self.host.name,
+                        "remoteName": self.remote_info.name,
+                        "remoteEntryUrl": _entry_error_args(self.remote_info)["remoteEntryUrl"],
+                        "expose": expose,
+                        "requestId": id,
+                        "availableExposes": ",".join(exposes) if exposes else None,
+                    },
+                )
+            loader.after_get_expose.emit(
+                {
+                    "id": id,
+                    "expose": expose,
+                    "module_info": self.remote_info,
+                    "remote_entry_exports": entry,
+                    "module_factory": factory,
+                    "origin": self.host,
+                }
+            )
+        except Exception as get_error:
+            loader.after_get_expose.emit(
+                {
+                    "id": id,
+                    "expose": expose,
+                    "module_info": self.remote_info,
+                    "remote_entry_exports": entry,
+                    "error": get_error,
+                    "origin": self.host,
+                }
+            )
+            raise
+
+        if not load_factory:
+            return factory
+        loader.before_execute_factory.emit(
+            {"id": id, "expose": expose, "module_info": self.remote_info, "load_factory": load_factory, "origin": self.host}
+        )
+        try:
+            content = factory()
+        except Exception as execute_error:
+            loader.after_execute_factory.emit(
+                {
+                    "id": id,
+                    "expose": expose,
+                    "module_info": self.remote_info,
+                    "load_factory": load_factory,
+                    "error": execute_error,
+                    "origin": self.host,
+                }
+            )
+            raise
+        loader.after_execute_factory.emit(
+            {
+                "id": id,
+                "expose": expose,
+                "module_info": self.remote_info,
+                "load_factory": load_factory,
+                "expose_module": content,
+                "origin": self.host,
+            }
+        )
+        return content

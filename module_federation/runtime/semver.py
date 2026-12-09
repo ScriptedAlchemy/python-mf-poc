@@ -53,7 +53,7 @@ _WS = _rx(r"\s+")
 _JS_NUMBER = _rx(r"^\s*[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?\s*$")
 
 
-def _js_number(value: Any) -> float:
+def js_number(value: Any) -> float:
     """JavaScript ``Number(string)`` for the inputs semver feeds it."""
     if isinstance(value, (int, float)):
         return float(value)
@@ -64,7 +64,7 @@ def _js_number(value: Any) -> float:
 
 
 def _num(value: Any) -> int:
-    return int(_js_number(value))
+    return int(js_number(value))
 
 
 def is_x_version(version: str | None) -> bool:
@@ -211,13 +211,13 @@ def _parse_range(range_: str) -> str:
 def _js_gt(a: Any, b: Any) -> bool:
     if isinstance(a, str) and isinstance(b, str):
         return a > b
-    x, y = _js_number(a), _js_number(b)
+    x, y = js_number(a), js_number(b)
     return not (math.isnan(x) or math.isnan(y)) and x > y
 
 
 def _number_or_self(atom: Any) -> Any:
     """JS ``Number(atom) || atom``: NaN and 0 are falsy, so the string survives."""
-    number = _js_number(atom)
+    number = js_number(atom)
     return atom if math.isnan(number) or number == 0 else number
 
 

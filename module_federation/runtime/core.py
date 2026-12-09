@@ -1,0 +1,152 @@
+"""Port of runtime-core src/core.ts (the ModuleFederation instance)."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from .errors import RUNTIME_010, coded_error
+from .global_state import federation_lock
+from .hooks import PluginSystem, SeriesHook, SyncHook, SyncWaterfallHook
+from .module import Module
+from .plugin import register_plugins
+from .remote import RemoteHandler
+from .share_utils import format_share_configs
+from .shared import SharedHandler
+from .types import (
+    DEFAULT_SCOPE,
+    CallFrom,
+    InitScope,
+    LoadShareExtraOptions,
+    Options,
+    PreloadRemoteArgs,
+    Remote,
+    RemoteEntryExports,
+    Shared,
+    ShareScope,
+    ShareScopeMap,
+    ShareStrategy,
+    UserOptions,
+    UserOptionsInput,
+    as_user_options,
+)
+
+RUNTIME_VERSION = "2.9.7"
+
+
+class ModuleFederation:
+    def __init__(self, user_options: UserOptionsInput) -> None:
+        user_options = as_user_options(user_options)
+        self.hooks = PluginSystem(
+            {
+                "before_init": SyncWaterfallHook("beforeInit"),
+                "init": SyncHook(),
+                "before_init_container": SyncWaterfallHook("beforeInitContainer"),
+                "init_container": SyncWaterfallHook("initContainer"),
+            }
+        )
+        self.loader_hook = PluginSystem(
+            {
+                "fetch": SeriesHook(),
+                "load_entry_error": SeriesHook(),
+                "after_load_entry": SeriesHook("afterLoadEntry"),
+                "before_init_remote": SeriesHook("beforeInitRemote"),
+                "after_init_remote": SeriesHook("afterInitRemote"),
+                "before_get_expose": SeriesHook("beforeGetExpose"),
+                "after_get_expose": SeriesHook("afterGetExpose"),
+                "before_execute_factory": SeriesHook("beforeExecuteFactory"),
+                "after_execute_factory": SeriesHook("afterExecuteFactory"),
+                "get_module_factory": SeriesHook(),
+            }
+        )
+        self.version = RUNTIME_VERSION
+        self.name = user_options.name
+        self.module_cache: dict[str, Module] = {}
+        default_options = Options(id="", name=user_options.name)
+        self.options = default_options
+        self.shared_handler = SharedHandler(self)
+        self.remote_handler = RemoteHandler(self)
+        self.share_scope_map: ShareScopeMap = self.shared_handler.share_scope_map
+        self.register_plugins([*default_options.plugins, *(user_options.plugins or [])])
+        self.options = self.format_options(default_options, user_options)
+
+    def init_options(self, user_options: UserOptionsInput) -> Options:
+        with federation_lock:
+            user_options = as_user_options(user_options)
+            if user_options.name and user_options.name != self.options.name:
+                coded_error(RUNTIME_010)
+            self.register_plugins(user_options.plugins)
+            self.options = self.format_options(self.options, user_options)
+            return self.options
+
+    def load_share(self, pkg_name: str, extra_options: LoadShareExtraOptions | None = None) -> Any:
+        """Returns the provider's factory (call it for the module), or ``False`` when nothing provides it."""
+        return self.shared_handler.load_share(pkg_name, extra_options)
+
+    async def aload_share(self, pkg_name: str, extra_options: LoadShareExtraOptions | None = None) -> Any:
+        return await asyncio.to_thread(self.load_share, pkg_name, extra_options)
+
+    def initialize_sharing(
+        self,
+        share_scope_name: str = DEFAULT_SCOPE,
+        init_scope: InitScope | None = None,
+        from_: CallFrom | None = None,
+        strategy: ShareStrategy | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> None:
+        self.shared_handler.initialize_sharing(share_scope_name, init_scope, from_, strategy, context)
+
+    def init_raw_container(self, name: str, url: str, container: RemoteEntryExports) -> Module:
+        return self.remote_handler.init_raw_container(name, url, container)
+
+    def load_remote(self, id: str, load_factory: bool = True, from_: CallFrom = "runtime") -> Any:
+        return self.remote_handler.load_remote(id, load_factory=load_factory, from_=from_)
+
+    async def aload_remote(self, id: str, load_factory: bool = True, from_: CallFrom = "runtime") -> Any:
+        return await asyncio.to_thread(self.load_remote, id, load_factory, from_)
+
+    def preload_remote(self, preload_options: list[PreloadRemoteArgs | str]) -> None:
+        self.remote_handler.preload_remote(preload_options)
+
+    def init_share_scope_map(
+        self, scope_name: str, share_scope: ShareScope, host_share_scope_map: ShareScopeMap | None = None
+    ) -> None:
+        self.shared_handler.init_share_scope_map(scope_name, share_scope, host_share_scope_map)
+
+    def format_options(self, global_options: Options, user_options: UserOptions) -> Options:
+        share_info, _ = format_share_configs(global_options, user_options)
+        res = self.hooks.lifecycle.before_init.emit(
+            {"origin": self, "user_options": user_options, "options": global_options, "share_info": share_info}
+        )
+        user_res: UserOptions = res["user_options"]
+        global_res: Options = res["options"]
+        remotes = self.remote_handler.format_and_register_remote(global_res, user_res)
+        all_share_infos, _ = self.shared_handler.register_shared(global_res, user_res)
+        plugins = list(global_res.plugins)
+        for plugin in user_res.plugins or []:
+            if not any(p is plugin for p in plugins):
+                plugins.append(plugin)
+        options = Options(
+            name=user_options.name or global_options.name,
+            id=user_res.id or global_options.id,
+            version=user_options.version if user_options.version is not None else global_options.version,
+            remotes=remotes,
+            shared=all_share_infos,
+            plugins=plugins,
+            share_strategy=user_options.share_strategy or global_options.share_strategy,
+        )
+        self.hooks.lifecycle.init.emit({"origin": self, "options": options})
+        return options
+
+    def register_plugins(self, plugins: list[Any] | None) -> None:
+        self.options.plugins = register_plugins(plugins, self)
+
+    def register_remotes(self, remotes: list[Remote], force: bool = False) -> None:
+        self.remote_handler.register_remotes(remotes, force=force)
+
+    def register_shared(self, shared: dict[str, Shared | list[Shared]]) -> None:
+        with federation_lock:
+            self.shared_handler.register_shared(
+                self.options,
+                UserOptions(name=self.options.name, shared=as_user_options({"name": self.name, "shared": shared}).shared),
+            )

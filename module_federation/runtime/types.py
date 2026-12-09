@@ -27,7 +27,7 @@ class Loading:
     A failed acquisition stays failed; callers get the same exception again.
     """
 
-    __slots__ = ("_fn", "_state", "_value")
+    __slots__ = ("_fn", "_state", "_value", "__weakref__")
 
     def __init__(self, fn: Callable[[], Any]) -> None:
         self._fn = fn
@@ -64,7 +64,7 @@ class Loading:
 
 
 @dataclass
-class SharedConfig:
+class ShareConfig:
     singleton: bool = False
     required_version: str | Literal[False] | None = None
     eager: bool = False
@@ -73,16 +73,18 @@ class SharedConfig:
 
 @dataclass(eq=False)
 class Shared:
-    """One provider record in a share scope (JS ``Shared``).
+    """One provider record in a share scope (JS ``Shared``), and the user input for one.
 
-    ``get_target_shared_options`` can produce a partial record (no version, no
-    config) exactly as the JS object merge can, so those fields are optional.
+    As input (JS ``ShareArgs``) ``share_config`` may be a partial mapping, ``scope``
+    a string, and ``get``/``lib`` absent; ``format_share`` fills the rest.
+    ``get_target_shared_options`` can produce a partial record exactly as the
+    JS object merge can, so the formatted fields stay optional.
     """
 
     version: str | None = None
     get: SharedGetter | None = None
-    share_config: SharedConfig | None = None
-    scope: list[str] | None = None
+    share_config: ShareConfig | Mapping[str, Any] | None = None
+    scope: str | list[str] | None = None
     from_: str = ""
     use_in: list[str] = field(default_factory=list)
     deps: list[str] = field(default_factory=list)
@@ -95,20 +97,6 @@ class Shared:
 ShareScope = dict[str, dict[str, Shared]]
 ShareScopeMap = dict[str, ShareScope]
 ShareInfos = dict[str, list[Shared]]
-
-
-@dataclass(eq=False)
-class ShareArgs:
-    """User input for one shared package version (JS ``ShareArgs``)."""
-
-    version: str | None = None
-    share_config: SharedConfig | Mapping[str, Any] | None = None
-    scope: str | list[str] | None = None
-    deps: list[str] | None = None
-    strategy: ShareStrategy | None = None
-    loaded: bool | None = None
-    get: SharedGetter | None = None
-    lib: Factory | None = None
 
 
 @dataclass(eq=False)
@@ -184,7 +172,7 @@ class UserOptions:
     id: str | None = None
     version: str | None = None
     remotes: list[Remote] | None = None
-    shared: Mapping[str, ShareArgs | list[ShareArgs]] | None = None
+    shared: Mapping[str, Shared | list[Shared]] | None = None
     plugins: list[Any] | None = None
     share_strategy: ShareStrategy | None = None
 
@@ -219,16 +207,16 @@ def as_user_options(value: UserOptionsInput) -> UserOptions:
         opts.remotes = [_build(Remote, r) for r in opts.remotes]
     if opts.shared is not None:
         opts.shared = {
-            k: [_build(ShareArgs, a) for a in v] if isinstance(v, list) else _build(ShareArgs, v)
+            k: [_build(Shared, a) for a in v] if isinstance(v, list) else _build(Shared, v)
             for k, v in opts.shared.items()
         }
     return opts
 
 
-def as_shared_config(value: SharedConfig | Mapping[str, Any] | None) -> dict[str, Any]:
+def as_shared_config(value: ShareConfig | Mapping[str, Any] | None) -> dict[str, Any]:
     """Fields the caller actually set, so defaults can be merged under them like a JS spread."""
     if value is None:
         return {}
-    if isinstance(value, SharedConfig):
+    if isinstance(value, ShareConfig):
         return {f.name: getattr(value, f.name) for f in fields(value) if getattr(value, f.name) is not None}
     return {k: v for k, v in value.items() if v is not None}

@@ -1,0 +1,388 @@
+"""Port of runtime-core src/shared/index.ts (SharedHandler).
+
+JS ``loadShare`` and ``loadShareSync`` collapse into one synchronous
+``load_share`` with ``loadShare``'s rules: a miss returns ``False``, and a
+provider's ``loading`` is a ``Loading`` that runs once under the federation lock.
+"""
+
+from __future__ import annotations
+
+import copy
+from typing import TYPE_CHECKING, Any
+
+from .errors import assert_, warn
+from .global_state import FEDERATION, federation_lock
+from .hooks import PluginSystem, SeriesHook, SyncHook, SyncWaterfallHook
+from .share_utils import (
+    add_use_in,
+    format_share_configs,
+    get_registered_share,
+    get_shared_versions,
+    get_target_shared_options,
+)
+from .types import (
+    DEFAULT_SCOPE,
+    CallFrom,
+    InitScope,
+    InitToken,
+    LoadShareExtraOptions,
+    Loading,
+    Options,
+    Shared,
+    ShareInfos,
+    ShareScope,
+    ShareScopeMap,
+    ShareStrategy,
+    UserOptions,
+)
+
+if TYPE_CHECKING:
+    from .core import ModuleFederation
+
+
+class SharedHandler:
+    def __init__(self, host: ModuleFederation) -> None:
+        self.host = host
+        self.share_scope_map: ShareScopeMap = {}
+        self.init_tokens: dict[str, InitToken] = {}
+        self.hooks = PluginSystem(
+            {
+                "before_register_share": SyncWaterfallHook("beforeRegisterShare"),
+                "after_register_share": SyncHook("afterRegisterShare"),
+                "after_resolve": SyncWaterfallHook("afterResolve"),
+                "before_load_share": SyncWaterfallHook("beforeLoadShare"),
+                "load_share": SeriesHook(),
+                "after_load_share": SyncHook("afterLoadShare"),
+                "error_load_share": SyncHook("errorLoadShare"),
+                "resolve_share": SyncWaterfallHook("resolveShare"),
+                "init_container_share_scope_map": SyncWaterfallHook("initContainerShareScopeMap"),
+            }
+        )
+        identifier = host.options.id or host.options.name
+        if identifier and identifier not in FEDERATION.share:
+            FEDERATION.share[identifier] = self.share_scope_map
+
+    def _emit_after_register_share(
+        self, pkg_name: str, scope: str, shared: Shared, previous: Shared | None, registered: Shared | None, trigger: str
+    ) -> None:
+        self.hooks.lifecycle.after_register_share.emit(
+            {
+                "pkg_name": pkg_name,
+                "scope": scope,
+                "shared": shared,
+                "previous_shared": previous,
+                "registered_shared": registered,
+                "trigger": trigger,
+                "share_scope_map": self.share_scope_map,
+                "origin": self.host,
+            }
+        )
+
+    def _emit_after_load_share(
+        self, pkg_name: str, share_info: Shared | None, selected: Shared | None, load_context: Any
+    ) -> None:
+        try:
+            self.hooks.lifecycle.after_load_share.emit(
+                {
+                    "pkg_name": pkg_name,
+                    "share_info": share_info,
+                    "selected_shared": selected,
+                    "shared": self.host.options.shared,
+                    "share_scope_map": self.share_scope_map,
+                    "lifecycle": "loadShare",
+                    "load_context": load_context,
+                    "origin": self.host,
+                }
+            )
+        except Exception as exc:  # noqa: BLE001 - observers never break a load
+            warn(exc)
+
+    def _emit_error_load_share(
+        self,
+        pkg_name: str,
+        share_info: Shared | None,
+        load_context: Any,
+        error: BaseException | None = None,
+        recovered: bool | None = None,
+    ) -> None:
+        try:
+            self.hooks.lifecycle.error_load_share.emit(
+                {
+                    "pkg_name": pkg_name,
+                    "share_info": share_info,
+                    "shared": self.host.options.shared,
+                    "share_scope_map": self.share_scope_map,
+                    "lifecycle": "loadShare",
+                    "origin": self.host,
+                    "error": error,
+                    "recovered": recovered,
+                    "load_context": load_context,
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            warn(exc)
+
+    def register_shared(self, global_options: Options, user_options: UserOptions) -> tuple[ShareInfos, ShareInfos]:
+        all_share_infos, new_share_infos = format_share_configs(global_options, user_options)
+        for pkg_name, infos in new_share_infos.items():
+            for info in infos:
+                for sc in info.scope or []:
+                    self.hooks.lifecycle.before_register_share.emit(
+                        {"origin": self.host, "pkg_name": pkg_name, "shared": info}
+                    )
+                    registered = get_shared_versions(self.share_scope_map.get(sc), pkg_name)
+                    previous = registered.get(info.version) if registered is not None else None
+                    if registered is None:
+                        self.set_shared(
+                            pkg_name,
+                            info,
+                            from_=user_options.name,
+                            lib=info.lib,
+                            get=info.get,
+                            loaded=info.loaded or bool(info.lib),
+                        )
+                    now = get_shared_versions(self.share_scope_map.get(sc), pkg_name)
+                    self._emit_after_register_share(
+                        pkg_name, sc, info, previous, now.get(info.version) if now else None, "runtime"
+                    )
+        return all_share_infos, new_share_infos
+
+    def load_share(self, pkg_name: str, extra_options: LoadShareExtraOptions | None = None) -> Any:
+        with federation_lock:
+            return self._load_share(pkg_name, extra_options)
+
+    def _load_share(self, pkg_name: str, extra_options: LoadShareExtraOptions | None) -> Any:
+        host = self.host
+        host_name = host.options.name
+        load_context = extra_options.context if extra_options else None
+        share_options = get_target_shared_options(pkg_name, extra_options, host.options.shared)
+        share_options_res: Shared | None = share_options
+        try:
+            for share_scope in share_options.scope or []:
+                self.initialize_sharing(share_scope, strategy=share_options.strategy, context=load_context)
+            res = self.hooks.lifecycle.before_load_share.emit(
+                {
+                    "pkg_name": pkg_name,
+                    "share_info": share_options,
+                    "shared": host.options.shared,
+                    "origin": host,
+                    "load_context": load_context,
+                }
+            )
+            share_options_res = res["share_info"]
+            load_context = res.get("load_context") or load_context
+            assert_(
+                share_options_res,
+                f'Cannot find shared "{pkg_name}" in host "{host_name}". Ensure the shared config for '
+                f'"{pkg_name}" is declared in the federation plugin options and the host has been '
+                "initialized before loading shares.",
+            )
+            resolved = share_options_res
+            registered = get_registered_share(
+                self.share_scope_map, pkg_name, resolved, self.hooks.lifecycle.resolve_share, load_context
+            )
+
+            if registered is not None:
+                target = registered
+                if target.lib:
+                    add_use_in(target, host_name)
+                    self._emit_after_load_share(pkg_name, resolved, registered, load_context)
+                    return target.lib
+                if target.loading and not target.loaded:
+                    factory = target.loading.result()
+                    target.loaded = True
+                    if not target.lib:
+                        target.lib = factory
+                    add_use_in(target, host_name)
+                    self._emit_after_load_share(pkg_name, resolved, registered, load_context)
+                    return factory
+                if not callable(target.get):
+                    self._emit_error_load_share(pkg_name, resolved, load_context, recovered=True)
+                    return False
+
+                def acquire_registered() -> Any:
+                    factory = target.get()
+                    add_use_in(target, host_name)
+                    target.loaded = True
+                    target.lib = factory
+                    return factory
+
+                loading = Loading(acquire_registered)
+                self.set_shared(pkg_name, registered, from_=host_name, lib=None, loaded=False, loading=loading)
+                factory = loading.result()
+                self._emit_after_load_share(pkg_name, resolved, registered, load_context)
+                return factory
+
+            if extra_options is not None and extra_options.custom_share_info:
+                self._emit_error_load_share(pkg_name, resolved, load_context, recovered=True)
+                return False
+            target = resolved
+            if not callable(target.get):
+                self._emit_error_load_share(pkg_name, resolved, load_context, recovered=True)
+                return False
+            published: list[Shared] = []
+
+            def acquire_own() -> Any:
+                factory = target.get()
+                target.lib = factory
+                target.loaded = True
+                add_use_in(target, host_name)
+                for record in published:
+                    if record.loading is loading and not record.lib:
+                        record.lib = factory
+                        record.loaded = True
+                return factory
+
+            loading = Loading(acquire_own)
+            self.set_shared(
+                pkg_name, resolved, from_=host_name, lib=None, loaded=False, loading=loading, published=published
+            )
+            factory = loading.result()
+            self._emit_after_load_share(pkg_name, resolved, resolved, load_context)
+            return factory
+        except Exception as exc:
+            self._emit_error_load_share(pkg_name, share_options_res, load_context, error=exc)
+            raise
+
+    def initialize_sharing(
+        self,
+        share_scope_name: str = DEFAULT_SCOPE,
+        init_scope: InitScope | None = None,
+        from_: CallFrom | None = None,
+        strategy: ShareStrategy | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> None:
+        with federation_lock:
+            self._initialize_sharing(share_scope_name, init_scope, from_, strategy, context)
+
+    def _initialize_sharing(
+        self,
+        share_scope_name: str,
+        init_scope: InitScope | None,
+        from_: CallFrom | None,
+        strategy: ShareStrategy | None,
+        context: dict[str, Any] | None,
+    ) -> None:
+        host = self.host
+        trigger = (context or {}).get("trigger") or from_ or "runtime"
+        if from_ != "build":
+            if init_scope is None:
+                init_scope = []
+            token = self.init_tokens.get(share_scope_name)
+            if token is None:
+                token = self.init_tokens[share_scope_name] = InitToken(from_=host.name)
+            if any(t is token for t in init_scope):
+                return
+            init_scope.append(token)
+
+        host_name = host.options.name
+        scope = self.share_scope_map.get(share_scope_name)
+        if scope is None:
+            scope = self.share_scope_map[share_scope_name] = {}
+
+        def register(name: str, shared: Shared) -> None:
+            versions = get_shared_versions(scope, name, create=True)
+            active = versions.get(shared.version)
+            active_eager = bool(active and active.share_config and active.share_config.eager)
+            # Upstream reads the incoming eager flag from a legacy top-level `shared.eager`
+            # that formatShare never sets, so an incoming share always counts as not eager.
+            incoming_eager = False
+            should_replace = active is None or (
+                active.strategy != "loaded-first"
+                and not active.loaded
+                and (incoming_eager if (not incoming_eager) != (not active_eager) else host_name > active.from_)
+            )
+            if should_replace:
+                versions[shared.version] = shared
+            self._emit_after_register_share(name, share_scope_name, shared, active, versions.get(shared.version), trigger)
+
+        def init_remote_module(key: str) -> None:
+            module = host.remote_handler.get_remote_module_and_options(key)[0]
+            resource_context = {
+                "initiator": "loadShare",
+                "id": key,
+                "resource_type": "remoteEntry",
+                "url": module.remote_info.entry,
+            }
+            entry = None
+            try:
+                entry = module.get_entry(None, resource_context)
+            except Exception as exc:  # noqa: BLE001 - errorLoadRemote may recover
+                entry = host.remote_handler.hooks.lifecycle.error_load_remote.emit(
+                    {
+                        "id": key,
+                        "error": exc,
+                        "from_": "runtime",
+                        "lifecycle": "beforeLoadShare",
+                        "remote": module.remote_info,
+                        "origin": host,
+                    }
+                )
+                if not entry:
+                    return
+            finally:
+                # prevent a self load loop: a host loading itself has a different init token
+                if entry is not None and callable(getattr(entry, "init", None)) and not module.initing:
+                    module.remote_entry_exports = entry
+                    module.init(None, init_scope, None, resource_context)
+
+        for share_name, infos in list(host.options.shared.items()):
+            for shared in infos:
+                if share_scope_name in (shared.scope or []):
+                    register(share_name, shared)
+
+        if host.options.share_strategy == "version-first" or strategy == "version-first":
+            for remote in list(host.options.remotes):
+                remote_scope = remote.share_scope
+                declared = (context or {}).get("share_scope_dispatch") == "declared"
+                if remote_scope == share_scope_name or (
+                    declared and isinstance(remote_scope, list) and share_scope_name in remote_scope
+                ):
+                    init_remote_module(remote.name)
+
+    def init_share_scope_map(
+        self, scope_name: str, share_scope: ShareScope, host_share_scope_map: ShareScopeMap | None = None
+    ) -> None:
+        with federation_lock:
+            self.share_scope_map[scope_name] = share_scope
+            self.hooks.lifecycle.init_container_share_scope_map.emit(
+                {
+                    "share_scope": share_scope,
+                    "options": self.host.options,
+                    "origin": self.host,
+                    "scope_name": scope_name,
+                    "host_share_scope_map": host_share_scope_map,
+                }
+            )
+
+    def set_shared(
+        self,
+        pkg_name: str,
+        shared: Shared,
+        from_: str,
+        lib: Any,
+        loaded: bool | None = None,
+        loading: Loading | None = None,
+        get: Any = None,
+        published: list[Shared] | None = None,
+    ) -> None:
+        version = shared.version
+        scope = shared.scope or DEFAULT_SCOPE
+        for sc in scope if isinstance(scope, list) else [scope]:
+            scope_entry = self.share_scope_map.get(sc)
+            if scope_entry is None:
+                scope_entry = self.share_scope_map[sc] = {}
+            versions = get_shared_versions(scope_entry, pkg_name, create=True)
+            record = versions.get(version)
+            if record is None:
+                # `{version, scope: [sc], ...shareInfo, lib}`: a shallow copy, so use_in stays shared
+                record = copy.copy(shared)
+                record.version, record.scope, record.lib = version, [sc], lib
+                versions[version] = record
+            for attr, value in (("loaded", loaded), ("loading", loading), ("get", get), ("lib", lib)):
+                if value and not getattr(record, attr):
+                    setattr(record, attr, value)
+            if loading is not None and record.loading is loading and published is not None:
+                published.append(record)
+            if from_ and record.from_ != from_:
+                record.from_ = from_

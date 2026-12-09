@@ -1,0 +1,263 @@
+"""Port of runtime-core src/utils/share.ts (without layers and tree shaking)."""
+
+from __future__ import annotations
+
+import copy
+import math
+import re
+from collections.abc import Callable, Mapping
+from typing import Any
+
+from .errors import error, warn
+from .hooks import SyncWaterfallHook
+from .semver import js_number, satisfy
+from .types import (
+    DEFAULT_SCOPE,
+    LoadShareExtraOptions,
+    Options,
+    Shared,
+    ShareConfig,
+    ShareInfos,
+    ShareScope,
+    ShareScopeMap,
+    ShareStrategy,
+    UserOptions,
+    as_shared_config,
+)
+
+_ARRAY_INDEX = re.compile(r"^(0|[1-9][0-9]*)$")
+
+
+def js_keys(entries: Mapping[str, Any]) -> list[str]:
+    """``Object.keys`` order: array-index keys ascending, then the rest in insertion order."""
+    keys = list(entries)
+    index = sorted((k for k in keys if _ARRAY_INDEX.match(k) and int(k) < 2**32 - 1), key=int)
+    return index + [k for k in keys if k not in index]
+
+
+def get_shared_versions(scope: ShareScope | None, pkg_name: str, create: bool = False) -> dict[str, Shared] | None:
+    if scope is None:
+        return None
+    versions = scope.get(pkg_name)
+    if versions is None and create:
+        versions = scope[pkg_name] = {}
+    return versions
+
+
+def remove_shared_version(scope: ShareScope, pkg_name: str, version: str) -> None:
+    versions = scope.get(pkg_name)
+    if versions is None:
+        return
+    versions.pop(version, None)
+    if not versions:
+        scope.pop(pkg_name, None)
+
+
+def array_options(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else [value]
+
+
+def format_share(share_args: Shared, from_: str, name: str, share_strategy: ShareStrategy | None) -> Shared:
+    if share_args.get is not None:
+        get = share_args.get
+    elif share_args.lib is not None:
+        lib = share_args.lib
+        get = lambda: lib  # noqa: E731
+    else:
+
+        def get() -> Callable[[], Any]:
+            return lambda: error(
+                f'Cannot get shared "{name}" from "{from_}": neither "get" nor "lib" is provided in the share config.'
+            )
+
+    config: dict[str, Any] = {
+        "required_version": f"^{share_args.version if share_args.version is not None else 'undefined'}",
+        "singleton": False,
+        "eager": False,
+        "strict_version": False,
+    }
+    config.update(as_shared_config(share_args.share_config))
+    scope = share_args.scope
+    formatted = copy.copy(share_args)
+    formatted.from_ = share_args.from_ or from_
+    formatted.share_config = ShareConfig(**config)
+    formatted.get = get
+    formatted.loaded = True if (share_args.loaded or share_args.lib is not None) else None
+    formatted.version = share_args.version if share_args.version is not None else "0"
+    formatted.scope = list(scope) if isinstance(scope, list) else [scope or DEFAULT_SCOPE]
+    formatted.strategy = share_args.strategy or share_strategy or "version-first"
+    formatted.use_in = list(share_args.use_in)
+    formatted.deps = list(share_args.deps)
+    return formatted
+
+
+def format_share_configs(prev_options: Options, new_options: UserOptions) -> tuple[ShareInfos, ShareInfos]:
+    """Returns ``(all_share_infos, new_share_infos)``.
+
+    Like the JS, ``all_share_infos`` is a shallow copy whose lists are the
+    previous options' lists, so appending a new version mutates them too.
+    """
+    from_ = new_options.name
+    new_infos: ShareInfos = {}
+    for pkg_name, args in (new_options.shared or {}).items():
+        new_infos[pkg_name] = [format_share(a, from_, pkg_name, new_options.share_strategy) for a in array_options(args)]
+
+    all_infos: ShareInfos = dict(prev_options.shared)
+    for key, infos in new_infos.items():
+        if key not in all_infos:
+            all_infos[key] = infos
+            continue
+        for info in infos:
+            if not any(existing.version == info.version for existing in all_infos[key]):
+                all_infos[key].append(info)
+    return all_infos, new_infos
+
+
+def _number_like(version: str) -> bool:
+    return not math.isnan(js_number(version))
+
+
+def version_lt(a: str, b: str) -> bool:
+    """True when ``a <= b`` (the upstream name says "lt"; the comparison is ``<=``)."""
+
+    def transform(version: str) -> str:
+        if _number_like(version):
+            return version + ".0" * max(0, 3 - len(version.split(".")))
+        return version
+
+    return satisfy(transform(a), f"<={transform(b)}")
+
+
+def find_version(versions: Mapping[str, Shared], cb: Callable[[str, str], bool] | None = None) -> Any:
+    callback = cb or version_lt
+    prev: Any = 0
+    for cur in js_keys(versions):
+        if not prev:
+            prev = cur
+        elif callback(prev, cur) or prev == "0":
+            # webpack's default provided version is "0" (ProvideSharedModule)
+            prev = cur
+    return prev
+
+
+def is_loaded(shared: Shared) -> bool:
+    return bool(shared.loaded) or callable(shared.lib)
+
+
+def _is_loading_or_loaded(shared: Shared) -> bool:
+    return is_loaded(shared) or bool(shared.loading)
+
+
+def find_singleton_version_order_by_version(versions: Mapping[str, Shared]) -> Any:
+    return find_version(versions, lambda prev, cur: not is_loaded(versions[prev]) and version_lt(prev, cur))
+
+
+def find_singleton_version_order_by_loaded(versions: Mapping[str, Shared]) -> Any:
+    def callback(prev: str, cur: str) -> bool:
+        if _is_loading_or_loaded(versions[cur]):
+            if _is_loading_or_loaded(versions[prev]):
+                return version_lt(prev, cur)
+            return True
+        if _is_loading_or_loaded(versions[prev]):
+            return False
+        return version_lt(prev, cur)
+
+    return find_version(versions, callback)
+
+
+def get_registered_share(
+    local_share_scope_map: ShareScopeMap | None,
+    pkg_name: str,
+    share_info: Shared,
+    resolve_share: SyncWaterfallHook,
+    load_context: dict[str, Any] | None = None,
+) -> Shared | None:
+    """The resolver returns the selected record directly; JS wraps it with a tree-shaking flag."""
+    if local_share_scope_map is None:
+        return None
+    share_config = share_info.share_config
+    scope = share_info.scope or DEFAULT_SCOPE
+    for sc in scope if isinstance(scope, list) else [scope]:
+        versions = get_shared_versions(local_share_scope_map.get(sc), pkg_name)
+        if not (share_config and versions):
+            continue
+        required = share_config.required_version
+        find = (
+            find_singleton_version_order_by_loaded
+            if share_info.strategy == "loaded-first"
+            else find_singleton_version_order_by_version
+        )
+        max_version = find(versions)
+
+        def default_resolver(sc: str = sc, versions: dict[str, Shared] = versions, max_version: Any = max_version) -> Shared | None:
+            shared = params["share_scope_map"][sc][pkg_name].get(max_version)
+            if share_config.singleton:
+                if isinstance(required, str) and not satisfy(max_version, required):
+                    msg = (
+                        f"Version {max_version} from {max_version and shared.from_} of shared singleton module "
+                        f"{pkg_name} does not satisfy the requirement of {share_info.from_} which needs {required})"
+                    )
+                    if share_config.strict_version:
+                        error(msg)
+                    warn(msg)
+                return shared
+            if required is False or required == "*":
+                return shared
+            if satisfy(max_version, required):
+                return shared
+            for version_key in js_keys(versions):
+                if satisfy(version_key, required):
+                    return versions[version_key]
+            return None
+
+        params: dict[str, Any] = {
+            "share_scope_map": local_share_scope_map,
+            "scope": sc,
+            "pkg_name": pkg_name,
+            "version": max_version,
+            "share_info": share_info,
+            "resolver": default_resolver,
+            "load_context": load_context,
+        }
+        resolved = resolve_share.emit(params) or params
+        return resolved["resolver"]()
+    return None
+
+
+def _merge_custom(base: Shared | None, custom: Mapping[str, Any] | None) -> Shared:
+    """The JS deep merge in getTargetSharedOptions: a new object, nested config merged, arrays by reference."""
+    out = copy.copy(base) if base is not None else Shared()
+    for key, value in (custom or {}).items():
+        if value is None:
+            continue
+        if key == "share_config":
+            merged = as_shared_config(out.share_config) if out.share_config is not None else {}
+            merged.update(as_shared_config(value))
+            out.share_config = ShareConfig(**merged)
+        else:
+            setattr(out, key, value)
+    return out
+
+
+def get_target_shared_options(
+    pkg_name: str, extra_options: LoadShareExtraOptions | None, share_infos: ShareInfos
+) -> Shared:
+    def default_resolver(shared_options: list[Shared] | None) -> Shared | None:
+        if not shared_options:
+            return None
+        version_map = {s.version: s for s in shared_options}
+        version = find_version(
+            version_map, lambda prev, cur: not is_loaded(version_map[prev]) and version_lt(prev, cur)
+        )
+        return version_map.get(version)
+
+    resolver = (extra_options.resolver if extra_options else None) or default_resolver
+    custom = extra_options.custom_share_info if extra_options else None
+    return _merge_custom(resolver(share_infos.get(pkg_name)), custom)
+
+
+def add_use_in(shared: Shared, from_: str) -> None:
+    if shared.use_in is None:
+        shared.use_in = []
+    if from_ not in shared.use_in:
+        shared.use_in.append(from_)
