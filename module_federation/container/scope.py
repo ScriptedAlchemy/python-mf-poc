@@ -149,9 +149,9 @@ class ContainerScope:
             parent = self.require(parent_local) if parent_local else self.root
             if local in self.modules:
                 return self.modules[local]
-            source, origin = self._read(record.file)
+            source, origin = self._read(record.file) if record.file is not None else ("", None)
             spec = ModuleSpec(fullname, _Require(self, local), origin=origin, is_package=record.package)
-            spec.has_location = True
+            spec.has_location = origin is not None
             module = ModuleType(fullname)
             module.__spec__ = spec
             module.__loader__ = spec.loader
@@ -161,11 +161,12 @@ class ContainerScope:
                 module.__path__ = []
                 spec.submodule_search_locations = []
             module.__builtins__ = self.builtins
-            linecache.cache[origin] = (len(source), None, source.splitlines(True), origin)
             self.modules[local] = module
             sys.modules[fullname] = module
             try:
-                exec(compile(source, origin, "exec", dont_inherit=True), module.__dict__)  # noqa: S102 - remote code runs with full trust, as in JS MF
+                if origin is not None:
+                    linecache.cache[origin] = (len(source), None, source.splitlines(True), origin)
+                    exec(compile(source, origin, "exec", dont_inherit=True), module.__dict__)  # noqa: S102 - remote code runs with full trust, as in JS MF
             except BaseException:
                 del self.modules[local]
                 sys.modules.pop(fullname, None)

@@ -9,6 +9,7 @@ scope knows ownership without probing the server.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import PurePosixPath
 from typing import Any, Literal
 
 from ..runtime.errors import RUNTIME_013, coded_error
@@ -16,10 +17,15 @@ from ..runtime.errors import RUNTIME_013, coded_error
 ImportMode = Literal["installed", "bundled", False]
 
 
+def is_relative_file(file: str) -> bool:
+    path = PurePosixPath(file)
+    return bool(path.parts) and not path.is_absolute() and ".." not in path.parts and not any(c in file for c in ":\\\0")
+
+
 @dataclass(frozen=True)
 class OwnedModule:
     name: str
-    file: str
+    file: str | None
     package: bool
 
 
@@ -66,12 +72,37 @@ class Manifest:
     remotes: list[ManifestRemote]
     modules: dict[str, OwnedModule] = field(default_factory=dict)
 
+    def validate(self) -> None:
+        for name, module in self.modules.items():
+            if not all(part.isidentifier() for part in name.split(".")):
+                raise ValueError(f"Invalid module name {name!r}")
+            if not isinstance(module.package, bool):
+                raise ValueError(f"Invalid package flag for {name!r}")
+            if module.file is None:
+                if not module.package:
+                    raise ValueError(f"Module {name!r} requires a source file")
+            elif not is_relative_file(module.file):
+                raise ValueError(f"Invalid module file {module.file!r}")
+            parent = name.rpartition(".")[0]
+            if parent and (parent not in self.modules or not self.modules[parent].package):
+                raise ValueError(f"Missing parent package {parent!r} for {name!r}")
+        for expose, module in self.exposes.items():
+            if expose != "." and (
+                not expose.startswith("./") or any(part in ("", ".", "..") for part in expose[2:].split("/"))
+            ):
+                raise ValueError(f"Invalid expose {expose!r}")
+            if module not in self.modules:
+                raise ValueError(f"Failed to find expose module. #BUILD-001 ({expose} -> {module})")
+
     @classmethod
     def parse(cls, data: Any, where: str) -> Manifest:
         try:
             meta = data["metaData"]
-            python = data["python"]
-            return cls(
+            module_rows = data["python"]["modules"]
+            modules = {m["name"]: OwnedModule(m["name"], m["file"], m["package"]) for m in module_rows}
+            if len(modules) != len(module_rows):
+                raise ValueError("Duplicate owned module names")
+            manifest = cls(
                 id=data["id"],
                 name=data["name"],
                 version=meta["buildInfo"]["buildVersion"],
@@ -98,9 +129,11 @@ class Manifest:
                     )
                     for r in data["remotes"]
                 ],
-                modules={m["name"]: OwnedModule(m["name"], m["file"], bool(m["package"])) for m in python["modules"]},
+                modules=modules,
             )
-        except (KeyError, TypeError) as exc:
+            manifest.validate()
+            return manifest
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
             coded_error(RUNTIME_013, {"manifestUrl": where}, f"{type(exc).__name__}: {exc}")
 
     def to_json(self) -> dict[str, Any]:
