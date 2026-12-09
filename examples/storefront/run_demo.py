@@ -30,25 +30,22 @@ REMOTES = ("catalog", "catalog_v2", "checkout", "checkout_v2", "reviews")
 @dataclass
 class Stack:
     urls: dict[str, str]
-    down_socket: socket.socket
     servers: list
 
     @property
     def down_url(self) -> str:
-        return f"http://127.0.0.1:{self.down_socket.getsockname()[1]}/mf-manifest.json"
+        return self.urls["recommendations"]
 
     def stop(self) -> None:
-        self.down_socket.close()
         for server in self.servers:
             server.shutdown()
             server.server_close()
 
 
 def start_remotes(workdir: Path) -> Stack:
-    stack = Stack({}, socket.socket(), [])
+    stack = Stack({}, [])
     try:
-        stack.down_socket.bind(("127.0.0.1", 0))
-        for name in REMOTES:
+        for name in (*REMOTES, "recommendations"):
             server, base = serve_in_thread(workdir / name)
             stack.servers.append(server)
             stack.urls[name] = f"{base}mf-manifest.json"
