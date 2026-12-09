@@ -9,7 +9,18 @@ description = "Module Federation runtime for Python, ported from @module-federat
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
+keywords = ["module federation", "plugins", "runtime", "micro frontends"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Programming Language :: Python :: 3",
+  "Topic :: Software Development :: Libraries",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://module-federation.io"
+Repository = "https://github.com/ScriptedAlchemy/python-mf-poc"
+"Module Federation (JavaScript)" = "https://github.com/module-federation/core"
 
 [project.optional-dependencies]
 dev = ["pytest>=7", "mypy>=1.10"]
