@@ -125,3 +125,26 @@ def test_deferred_raw_factory_runs_under_the_federation_lock():
     assert instance.load_remote("remote/value") is True
     factory = instance.load_remote("remote/value", load_factory=False)
     assert factory() is True
+
+
+def test_after_execute_factory_observer_receives_its_own_error():
+    failure = ValueError("observer failed")
+    observed = []
+
+    def observe(event):
+        observed.append(event)
+        if "error" not in event:
+            raise failure
+
+    instance = ModuleFederation({
+        "name": "host",
+        "remotes": [Remote("remote", MAIN, type="module")],
+        "plugins": [{"name": "observer", "after_execute_factory": observe}],
+    })
+    with pytest.raises(ValueError) as error:
+        instance.load_remote("remote/say")
+    assert error.value is failure
+    succeeded, failed = observed
+    assert succeeded["expose_module"]() == "hello world"
+    assert failed["error"] is failure
+    assert failed["id"] == succeeded["id"] == "remote/say"
