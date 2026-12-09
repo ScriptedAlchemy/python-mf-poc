@@ -3,6 +3,7 @@
 import pytest
 
 from module_federation import FederationError, ModuleFederation, Remote
+from module_federation.runtime.global_state import federation_lock
 from support import StaticContainer
 
 MAIN = StaticContainer({"./say": lambda: (lambda: "hello world"), "./shared-button": lambda: object()})
@@ -116,3 +117,11 @@ def test_the_name_option_cannot_change():
     with pytest.raises(FederationError) as info:
         gm.init_options({"name": "other"})
     assert info.value.code == "RUNTIME-010"
+
+
+def test_deferred_raw_factory_runs_under_the_federation_lock():
+    entry = StaticContainer({"./value": federation_lock._is_owned})
+    instance = ModuleFederation({"name": "host", "remotes": [Remote("remote", entry, type="module")]})
+    assert instance.load_remote("remote/value") is True
+    factory = instance.load_remote("remote/value", load_factory=False)
+    assert factory() is True
