@@ -41,6 +41,9 @@ class FederationRuntimePlugin:
     def fetch(self, args: payloads.FetchPayload) -> str | bytes | Literal[False] | None:
         return None
 
+    def resolve_import(self, args: payloads.ResolveImportPayload) -> payloads.ResolveImportPayload | None:
+        return None
+
     def load_entry_error(self, args: payloads.LoadEntryErrorPayload) -> RemoteEntryExports | None:
         return None
 

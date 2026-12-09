@@ -7,7 +7,7 @@ from typing import Any
 
 from .errors import RUNTIME_010, coded_error
 from .global_state import FEDERATION, federation_lock
-from .hooks import FetchHook, PluginSystem, SeriesHook, SyncHook, SyncWaterfallHook
+from .hooks import FetchHook, PluginSystem, ResolveImportHook, SeriesHook, SyncHook, SyncWaterfallHook
 from .module import Module
 from .plugin import register_plugins
 from .remote import RemoteHandler
@@ -48,6 +48,7 @@ class ModuleFederation:
         self.loader_hook = PluginSystem(
             {
                 "fetch": FetchHook(),
+                "resolve_import": ResolveImportHook(),
                 "load_entry_error": SeriesHook(),
                 "after_load_entry": SeriesHook("afterLoadEntry"),
                 "before_init_remote": SeriesHook("beforeInitRemote"),

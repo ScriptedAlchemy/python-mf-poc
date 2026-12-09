@@ -63,6 +63,15 @@ class FetchPayload(TypedDict):
     resource_context: ResourceContext
 
 
+ImportKind = Literal["remote", "shared", "owned", "external"]
+
+
+class ResolveImportPayload(_Origin):
+    name: str
+    importer: str
+    kind: ImportKind
+
+
 class LoadEntryPayload(_Origin):
     loader_hook: PluginSystem
     remote_info: RemoteInfo
