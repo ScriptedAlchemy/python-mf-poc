@@ -8,11 +8,13 @@ names as the containers' private ones.
 """
 
 import asyncio
+import importlib
 import json
 import pickle
 import sys
 import threading
 import types
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -390,3 +392,38 @@ def test_local_star_import_loads_a_submodule_listed_in_all(tmp_path):
     )
     host = create_instance({"name": "host", "remotes": [Remote("stars", str(entry))]})
     assert host.load_remote("stars/widget").VALUE == 7
+
+
+def test_native_qualified_import_can_see_a_module_still_executing(tmp_path, monkeypatch):
+    sync = types.ModuleType("mf_test_import_events")
+    sync.started = threading.Event()
+    sync.finish = threading.Event()
+    monkeypatch.setitem(sys.modules, sync.__name__, sync)
+    entry = write_import_fixture(
+        tmp_path / "atomic",
+        {"widget.py": (
+            "from dataclasses import dataclass\n"
+            "from mf_test_import_events import started, finish\n"
+            "started.set()\n"
+            "assert finish.wait(10)\n"
+            "@dataclass\n"
+            "class Result:\n"
+            "    value: 'int' = 7\n"
+        )},
+        {"./widget": "widget"},
+        name="atomic",
+    )
+    host = create_instance({"name": "host", "remotes": [Remote("atomic", str(entry))]})
+    factory = host.load_remote("atomic/widget", load_factory=False)
+    name = host.module_cache["atomic"].remote_entry_exports.scope.prefix + ".widget"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        running = pool.submit(factory)
+        try:
+            assert sync.started.wait(5)
+            observed = pool.submit(importlib.import_module, name).result(timeout=5)
+            assert not hasattr(observed, "Result")
+        finally:
+            sync.finish.set()
+        assert running.result(timeout=5) is observed
+    assert observed.Result().value == 7
