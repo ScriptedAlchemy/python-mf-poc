@@ -1,5 +1,7 @@
 """Port of runtime-core __tests__/register-remotes.spec.ts, plus removeRemote's share-scope cleanup."""
 
+import pytest
+
 from module_federation import LoadShareExtraOptions, ModuleFederation, Remote, Shared, create_instance
 from support import InstanceContainer, StaticContainer
 
@@ -76,3 +78,37 @@ def test_force_removes_the_old_remotes_unused_shares_and_keeps_used_ones():
     assert "used" in scope
     assert "app1" not in host.module_cache
     assert disposed == [True]
+
+
+def _raw_container(remote, name):
+    class Container:
+        def init(self, share_scope, init_scope=None, opts=None):
+            remote.init_options({"name": remote.options.name, "remotes": []})
+            remote.init_share_scope_map("default", share_scope, getattr(opts, "share_scope_map", None) or {})
+            remote.initialize_sharing("default", init_scope=init_scope, strategy=remote.options.share_strategy)
+
+        def get(self, expose):
+            return lambda: {"marker": f"{name}:{expose}"}
+
+    return Container()
+
+
+@pytest.mark.parametrize("strategy", ["version-first", "loaded-first"])
+def test_an_empty_host_scope_is_shared_by_reference_not_replaced(strategy):
+    # Held-out oracle s265: an existing but empty host scope must not be swapped for a new dict.
+    zhost = ModuleFederation({"name": "zhost", "share_strategy": strategy})
+    r1 = ModuleFederation({"name": "r1", "shared": {"lib": Shared(version="2.0.0", get=lambda: lambda: "r1/lib@2.0.0")}})
+    r2 = ModuleFederation({"name": "r2"})
+    for name, inst in (("r1", r1), ("r2", r2)):
+        url = f"http://oracle/{name}/remoteEntry.js"
+        zhost.register_remotes([Remote(name=name, entry=url)])
+        zhost.init_raw_container(name, url, _raw_container(inst, name))
+
+    assert zhost.load_remote("r2/thing") == {"marker": "r2:./thing"}
+    assert r1.load_share("lib")() == "r1/lib@2.0.0"
+    assert zhost.load_remote("r1/thing") == {"marker": "r1:./thing"}
+
+    scope = zhost.share_scope_map["default"]
+    assert r1.share_scope_map["default"] is scope
+    assert r2.share_scope_map["default"] is scope
+    assert "2.0.0" in scope["lib"]

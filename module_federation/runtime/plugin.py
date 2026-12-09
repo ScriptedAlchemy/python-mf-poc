@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 from .errors import assert_
 from .global_state import get_global_host_plugins
 from .hooks import plugin_member, plugin_name
+from .types import js_falsy
 
 if TYPE_CHECKING:
     from .core import ModuleFederation
@@ -16,7 +17,7 @@ if TYPE_CHECKING:
 def _plugins_to_register(plugins: list[Any] | None) -> list[Any]:
     by_name: dict[str, Any] = {}
     for plugin in [*(plugins or []), *get_global_host_plugins()]:
-        if not plugin:
+        if js_falsy(plugin):
             continue
         assert_(plugin_name(plugin), "A name must be provided by the plugin.")
         by_name.setdefault(plugin_name(plugin), plugin)

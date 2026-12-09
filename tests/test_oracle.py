@@ -5,6 +5,8 @@ import importlib.util
 import json
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 ORACLE = ROOT / "tools" / "oracle"
 
@@ -16,9 +18,10 @@ def load_replay():
     return module
 
 
-def test_oracle_replay_matches_upstream(capsys):
+@pytest.mark.parametrize("recording", ["oracle.json", "oracle-sparse.json"])
+def test_oracle_replay_matches_upstream(recording):
     replay = load_replay()
-    oracle = json.loads((ORACLE / "oracle.json").read_text())
+    oracle = json.loads((ORACLE / recording).read_text())
     adapter = replay.Adapter()
 
     semver_rows = [r for r in oracle["semver"] if r[1] not in replay.UPSTREAM_BUG_RANGES]

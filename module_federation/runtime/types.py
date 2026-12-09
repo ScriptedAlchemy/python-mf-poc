@@ -193,6 +193,19 @@ class PreloadRemoteArgs:
 UserOptionsInput = Union[UserOptions, Mapping[str, Any]]
 
 
+def js_falsy(value: Any) -> bool:
+    """JavaScript falsiness. Unlike Python, an empty dict, list or other object is truthy in JS."""
+    if value is None or value is False:
+        return True
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return value == 0 or value != value
+    if isinstance(value, str):
+        return value == ""
+    return False
+
+
 def _build(cls: type, value: Any) -> Any:
     if value is None or isinstance(value, cls):
         return value

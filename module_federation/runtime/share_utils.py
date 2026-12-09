@@ -23,6 +23,7 @@ from .types import (
     ShareStrategy,
     UserOptions,
     as_shared_config,
+    js_falsy,
 )
 
 _ARRAY_INDEX = re.compile(r"^(0|[1-9][0-9]*)$")
@@ -84,8 +85,9 @@ def format_share(share_args: Shared, from_: str, name: str, share_strategy: Shar
     formatted.get = get
     formatted.loaded = True if (share_args.loaded or share_args.lib is not None) else None
     formatted.version = share_args.version if share_args.version is not None else "0"
-    formatted.scope = list(scope) if isinstance(scope, list) else [scope or DEFAULT_SCOPE]
-    formatted.strategy = share_args.strategy or share_strategy or "version-first"
+    formatted.scope = list(scope) if isinstance(scope, list) else [DEFAULT_SCOPE if scope is None else scope]
+    strategy = share_args.strategy if share_args.strategy is not None else share_strategy
+    formatted.strategy = "version-first" if js_falsy(strategy) else strategy
     formatted.use_in = list(share_args.use_in)
     formatted.deps = list(share_args.deps)
     return formatted
@@ -176,10 +178,10 @@ def get_registered_share(
     if local_share_scope_map is None:
         return None
     share_config = share_info.share_config
-    scope = share_info.scope or DEFAULT_SCOPE
+    scope = DEFAULT_SCOPE if share_info.scope is None else share_info.scope
     for sc in scope if isinstance(scope, list) else [scope]:
         versions = get_shared_versions(local_share_scope_map.get(sc), pkg_name)
-        if not (share_config and versions):
+        if share_config is None or not versions:
             continue
         required = share_config.required_version
         find = (
@@ -243,7 +245,7 @@ def get_target_shared_options(
     pkg_name: str, extra_options: LoadShareExtraOptions | None, share_infos: ShareInfos
 ) -> Shared:
     def default_resolver(shared_options: list[Shared] | None) -> Shared | None:
-        if not shared_options:
+        if shared_options is None:
             return None
         version_map = {s.version: s for s in shared_options}
         version = find_version(

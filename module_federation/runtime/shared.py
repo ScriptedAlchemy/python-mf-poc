@@ -34,6 +34,7 @@ from .types import (
     ShareScopeMap,
     ShareStrategy,
     UserOptions,
+    js_falsy,
 )
 
 if TYPE_CHECKING:
@@ -170,7 +171,7 @@ class SharedHandler:
                 }
             )
             share_options_res = res["share_info"]
-            load_context = res.get("load_context") or load_context
+            load_context = load_context if js_falsy(res.get("load_context")) else res["load_context"]
             assert_(
                 share_options_res,
                 f'Cannot find shared "{pkg_name}" in host "{host_name}". Ensure the shared config for '
@@ -184,14 +185,14 @@ class SharedHandler:
 
             if registered is not None:
                 target = registered
-                if target.lib:
+                if not js_falsy(target.lib):
                     add_use_in(target, host_name)
                     self._emit_after_load_share(pkg_name, resolved, registered, load_context)
                     return target.lib
-                if target.loading and not target.loaded:
+                if target.loading is not None and not target.loaded:
                     factory = target.loading.result()
                     target.loaded = True
-                    if not target.lib:
+                    if js_falsy(target.lib):
                         target.lib = factory
                     add_use_in(target, host_name)
                     self._emit_after_load_share(pkg_name, resolved, registered, load_context)
@@ -213,7 +214,7 @@ class SharedHandler:
                 self._emit_after_load_share(pkg_name, resolved, registered, load_context)
                 return factory
 
-            if extra_options is not None and extra_options.custom_share_info:
+            if extra_options is not None and extra_options.custom_share_info is not None:
                 self._emit_error_load_share(pkg_name, resolved, load_context, recovered=True)
                 return False
             target = resolved
@@ -228,7 +229,7 @@ class SharedHandler:
                 target.loaded = True
                 add_use_in(target, host_name)
                 for record in published:
-                    if record.loading is loading and not record.lib:
+                    if record.loading is loading and js_falsy(record.lib):
                         record.lib = factory
                         record.loaded = True
                 return factory
@@ -318,11 +319,11 @@ class SharedHandler:
                         "origin": host,
                     }
                 )
-                if not entry:
+                if js_falsy(entry):
                     return
             finally:
                 # prevent a self load loop: a host loading itself has a different init token
-                if entry is not None and callable(getattr(entry, "init", None)) and not module.initing:
+                if not js_falsy(entry) and callable(getattr(entry, "init", None)) and not module.initing:
                     module.remote_entry_exports = entry
                     module.init(None, init_scope, None, resource_context)
 
@@ -367,7 +368,7 @@ class SharedHandler:
         published: list[Shared] | None = None,
     ) -> None:
         version = shared.version
-        scope = shared.scope or DEFAULT_SCOPE
+        scope = DEFAULT_SCOPE if shared.scope is None else shared.scope
         for sc in scope if isinstance(scope, list) else [scope]:
             scope_entry = self.share_scope_map.get(sc)
             if scope_entry is None:
@@ -380,7 +381,7 @@ class SharedHandler:
                 record.version, record.scope, record.lib = version, [sc], lib
                 versions[version] = record
             for attr, value in (("loaded", loaded), ("loading", loading), ("get", get), ("lib", lib)):
-                if value and not getattr(record, attr):
+                if not js_falsy(value) and js_falsy(getattr(record, attr)):
                     setattr(record, attr, value)
             if loading is not None and record.loading is loading and published is not None:
                 published.append(record)

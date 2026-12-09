@@ -29,6 +29,7 @@ from .types import (
     RemoteInfo,
     ShareScope,
     ShareScopeMap,
+    js_falsy,
 )
 
 if TYPE_CHECKING:
@@ -46,9 +47,9 @@ def compose_remote_request_id(remote_name: str, expose: str | None = None) -> st
 def get_remote_info(remote: Remote) -> RemoteInfo:
     return RemoteInfo(
         name=remote.name,
-        entry=remote.entry or "",
+        entry=remote.entry if remote.entry is not None else "",
         type=remote.type or DEFAULT_REMOTE_TYPE,
-        share_scope=remote.share_scope or DEFAULT_SCOPE,
+        share_scope=DEFAULT_SCOPE if js_falsy(remote.share_scope) else remote.share_scope,
         alias=remote.alias,
         version=remote.version,
     )
@@ -95,7 +96,7 @@ def _load_entry(origin: ModuleFederation, remote_info: RemoteInfo, resource_cont
                 "resource_context": resource_context,
             }
         )
-        if not res:
+        if js_falsy(res):
             if remote_info.type != "module":
                 coded_error(
                     RUNTIME_001,
@@ -122,7 +123,7 @@ def _load_entry(origin: ModuleFederation, remote_info: RemoteInfo, resource_cont
                     "unique_key": get_remote_entry_unique_key(remote_info),
                 }
             )
-            if recovered:
+            if not js_falsy(recovered):
                 loader_hook.after_load_entry.emit(
                     {
                         "origin": origin,
@@ -148,7 +149,7 @@ def get_remote_entry(
     _in_error_handling: bool = False,
 ) -> RemoteEntryExports:
     """One load per (remote name, entry) for the whole process, like ``globalLoading``."""
-    if remote_entry_exports:
+    if not js_falsy(remote_entry_exports):
         origin.loader_hook.lifecycle.after_load_entry.emit(
             {
                 "origin": origin,
@@ -198,11 +199,11 @@ def create_remote_entry_init_options(
     if not keys:
         keys.append(DEFAULT_SCOPE)
     for key in keys:
-        if not host_share_scope_map.get(key):
+        if js_falsy(host_share_scope_map.get(key)):
             host_share_scope_map[key] = {}
     options = RemoteEntryInitOptions(
         version=remote_info.version or "",
-        share_scope_keys=keys if isinstance(share_scope, list) else (share_scope or DEFAULT_SCOPE),
+        share_scope_keys=keys if isinstance(share_scope, list) else (DEFAULT_SCOPE if js_falsy(share_scope) else share_scope),
         share_scope_map=host_share_scope_map,
     )
     return options, host_share_scope_map[keys[0]], raw_init_scope if raw_init_scope is not None else []
@@ -231,7 +232,7 @@ class Module:
             remote_entry_exports=self.remote_entry_exports,
             resource_context=context,
         )
-        assert_(entry, f"remoteEntryExports is undefined \n {self.remote_info}")
+        assert_(not js_falsy(entry), f"remoteEntryExports is undefined \n {self.remote_info}")
         self.remote_entry_exports = entry
         return entry
 
@@ -324,9 +325,9 @@ class Module:
                 {"remote_entry_exports": entry, "expose": expose, "module_info": self.remote_info}
             )
             factory = hook_factory if callable(hook_factory) else None
-            if not factory:
+            if js_falsy(factory):
                 factory = entry.get(expose)
-            if not factory:
+            if js_falsy(factory):
                 exposes = getattr(entry, "exposes", None)
                 coded_error(
                     RUNTIME_014,

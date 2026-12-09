@@ -116,7 +116,7 @@ class PluginSystem:
             self.registered_plugins[name] = plugin
             for key in self.lifecycle_keys:
                 handler = plugin_member(plugin, key)
-                if handler:
+                if callable(handler):
                     getattr(self.lifecycle, key).on(handler)
 
     def remove_plugin(self, name: str) -> None:
@@ -125,6 +125,6 @@ class PluginSystem:
         assert_(plugin, f'The plugin "{name}" is not registered.')
         for key in self.lifecycle_keys:
             handler = plugin_member(plugin, key)
-            if handler:
+            if callable(handler):
                 getattr(self.lifecycle, key).remove(handler)
         del self.registered_plugins[name]

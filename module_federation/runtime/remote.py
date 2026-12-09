@@ -19,6 +19,7 @@ from .types import (
     Remote,
     ShareScope,
     UserOptions,
+    js_falsy,
 )
 
 if TYPE_CHECKING:
@@ -56,10 +57,6 @@ def match_remote(remotes: list[Remote], name_or_alias: str) -> Remote | None:
         if name_or_alias == remote.name or (remote.alias and name_or_alias == remote.alias):
             return remote
     return None
-
-
-def _js_falsy(value: Any) -> bool:
-    return value is None or value is False or (isinstance(value, (int, float, str)) and not value)
 
 
 class RemoteHandler:
@@ -106,8 +103,8 @@ class RemoteHandler:
         lifecycle = self.hooks.lifecycle
         start = match_remote_with_name_and_expose(host.options.remotes, id)
         request_id = id
-        expose = start.expose if start else None
-        remote_info = get_remote_info(start.remote) if start else None
+        expose = start.expose if start is not None else None
+        remote_info = get_remote_info(start.remote) if start is not None else None
         options = {"load_factory": load_factory, "from_": from_}
         after_args: dict[str, Any] | None = None
         try:
@@ -153,7 +150,7 @@ class RemoteHandler:
                     "origin": host,
                 }
                 raise
-            if _js_falsy(fail_over):
+            if js_falsy(fail_over):
                 after_args = {
                     "id": request_id,
                     "expose": expose,
@@ -199,7 +196,7 @@ class RemoteHandler:
                     results.append({"remote": remote, "id": preload_id, "status": "success"})
                 except Exception as exc:  # noqa: BLE001 - collected and raised after the hook
                     results.append({"remote": remote, "id": f"{name}/*", "status": "error", "error": exc})
-                    preload_error = preload_error or exc
+                    preload_error = exc if preload_error is None else preload_error
             lifecycle.after_preload_remote.emit(
                 {"preload_ops": preload_options, "options": host.options, "origin": host, "results": results, "error": preload_error}
             )
@@ -234,7 +231,7 @@ class RemoteHandler:
                     "lifecycle": "beforeRequest",
                 }
             )
-            if not args:
+            if js_falsy(args):
                 raise
         id_res = args["id"]
         split = match_remote_with_name_and_expose(host.options.remotes, id_res)
@@ -288,9 +285,9 @@ class RemoteHandler:
                     f"The alias {remote.alias} of remote {remote.name} is not allowed to be the prefix of "
                     f"{clash.name if clash else 'undefined'} name or alias",
                 )
-            if not remote.share_scope:
+            if js_falsy(remote.share_scope):
                 remote.share_scope = DEFAULT_SCOPE
-            if not remote.type:
+            if js_falsy(remote.type):
                 remote.type = DEFAULT_REMOTE_TYPE
 
         lifecycle = self.hooks.lifecycle

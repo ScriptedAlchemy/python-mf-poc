@@ -2,7 +2,10 @@
 // (bundled from source into runtime-core.cjs) and records what the JS runtime does.
 // The Python port replays the same scenarios and must give the same answers.
 //
-//   node oracle.cjs [count=400] [seed=1000] > oracle.json
+//   node oracle.cjs [count=400] [seed=1000] [profile=default|sparse] > oracle.json
+//
+// The sparse profile gives fewer instances a shared config and loads remotes
+// earlier, so empty share scopes get initialized before any provider joins.
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
@@ -35,18 +38,31 @@ function rng(seed) {
   return () => ((s = (Math.imul(s, 1664525) + 1013904223) >>> 0) / 4294967296);
 }
 const SEED = Number(process.argv[3] || 1000);
+const PROFILE = process.argv[4] || 'default';
+const SHARED_P = PROFILE === 'sparse' ? 0.45 : 0.9;
+const REMOTE_P = PROFILE === 'sparse' ? 0.5 : 0.35;
 const pick = (r, xs) => xs[Math.floor(r() * xs.length)];
 
 const VERSIONS = ['1.0.0', '1.1.0', '1.2.0', '2.0.0', '2.1.0'];
 const RANGES = [undefined, '^1.0.0', '^2.0.0', '>=1.1.0', '~1.1.0', '*', false];
 
+// rng(SEED + i) makes the first draws of consecutive seeds nearly equal, so the
+// default profile gives every scenario the same instance count. The sparse
+// profile hashes the seed and discards a few draws to decorrelate them.
+function scenarioRng(i) {
+  if (PROFILE === 'default') return rng(SEED + i);
+  const r = rng(Math.imul(SEED + i, 2654435761) >>> 0);
+  for (let k = 0; k < 4; k++) r();
+  return r;
+}
+
 function genScenario(i) {
-  const r = rng(SEED + i);
+  const r = scenarioRng(i);
   const names = r() < 0.5 ? ['host', 'r1'] : ['host', 'r1', 'r2'];
   if (r() < 0.25) names[0] = 'zhost'; // name ordering feeds the replace rule
   const instances = names.map((name, idx) => {
     const inst = { name, shareStrategy: pick(r, ['version-first', 'loaded-first']), shared: {}, remotes: idx === 0 ? names.slice(1) : [] };
-    if (r() < 0.9) {
+    if (r() < SHARED_P) {
       const cfg = { singleton: r() < 0.6, eager: r() < 0.15, strictVersion: r() < 0.2 };
       const range = pick(r, RANGES);
       if (range !== undefined) cfg.requiredVersion = range;
@@ -57,7 +73,7 @@ function genScenario(i) {
   const steps = [];
   const n = 3 + Math.floor(r() * 4);
   for (let k = 0; k < n; k++) {
-    if (r() < 0.35) steps.push({ op: 'loadRemote', instance: names[0], id: `${pick(r, names.slice(1))}/thing` });
+    if (r() < REMOTE_P) steps.push({ op: 'loadRemote', instance: names[0], id: `${pick(r, names.slice(1))}/thing` });
     else steps.push({ op: 'loadShare', instance: pick(r, names), pkg: 'lib' });
   }
   return { id: `s${String(i).padStart(3, '0')}`, instances, steps };
@@ -190,7 +206,7 @@ function matchTable(rt) {
     sc.expected = await runScenario(sc);
     scenarios.push(sc);
   }
-  process.stdout.write(JSON.stringify({ upstream: 'module-federation/core@2f10c6cfe (v2.9.7)', seed: SEED, semver: semverTable(rt), match: matchTable(rt), scenarios }, null, 1));
+  process.stdout.write(JSON.stringify({ upstream: 'module-federation/core@2f10c6cfe (v2.9.7)', seed: SEED, ...(PROFILE === 'default' ? {} : { profile: PROFILE }), semver: semverTable(rt), match: matchTable(rt), scenarios }, null, 1));
 })().catch((e) => {
   console.error(e);
   process.exit(1);
