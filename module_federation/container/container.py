@@ -61,7 +61,10 @@ class Container:
                 name=manifest.name,
                 id=f"{manifest.name}@{manifest.version}",
                 version=manifest.version,
-                remotes=[Remote(name=r.name, alias=r.alias, entry=r.entry, share_scope=r.share_scope) for r in manifest.remotes],
+                remotes=[
+                    Remote(name=r.name, alias=r.alias, entry=source.resolve_entry(r.entry), share_scope=r.share_scope)
+                    for r in manifest.remotes
+                ],
                 shared=provided,
                 share_strategy=manifest.share_strategy,  # type: ignore[arg-type]
                 plugins=[manifest_plugin()],

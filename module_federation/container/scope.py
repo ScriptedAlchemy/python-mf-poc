@@ -93,17 +93,19 @@ def _allocate_prefix(name: str) -> str:
 class RemoteNamespace(ModuleType):
     """``import catalog`` inside a container: attributes load ``catalog/<attr>``."""
 
-    def __init__(self, instance: ModuleFederation, request: str, fullname: str) -> None:
+    def __init__(self, scope: ContainerScope, request: str, fullname: str) -> None:
         super().__init__(fullname)
-        self.__dict__["_mf_instance"] = instance
+        self.__dict__["_mf_scope"] = scope
         self.__dict__["_mf_request"] = request
 
     def __getattr__(self, attr: str) -> Any:
         if attr.startswith("__"):
             raise AttributeError(attr)
-        value = self._mf_instance.load_remote(f"{self._mf_request}/{attr}")
-        self.__dict__[attr] = value
-        return value
+        with federation_lock:
+            self._mf_scope._check_live()
+            value = self._mf_scope.instance.load_remote(f"{self._mf_request}/{attr}")
+            self.__dict__[attr] = value
+            return value
 
 
 class ContainerScope:
@@ -132,6 +134,7 @@ class ContainerScope:
         self.root.__path__ = []
         self.root.__package__ = self.prefix
         sys.modules[self.prefix] = self.root
+        setattr(sys.modules[ROOT], self.prefix.rpartition(".")[2], self.root)
         _scopes[self.prefix] = self
 
     def require(self, local: str) -> ModuleType:
@@ -180,6 +183,10 @@ class ContainerScope:
             self._released = True
             self.modules.clear()
             _scopes.pop(self.prefix, None)
+            root = sys.modules.get(ROOT)
+            name = self.prefix.rpartition(".")[2]
+            if root is not None and vars(root).get(name) is self.root:
+                delattr(root, name)
             for name in [n for n in sys.modules if n == self.prefix or n.startswith(self.prefix + ".")]:
                 del sys.modules[name]
 
@@ -232,16 +239,29 @@ class ContainerScope:
         return any(top in (r.name, r.alias) for r in self.instance.options.remotes)
 
     def _import_remote(self, top: str, rest: str, fromlist: Any) -> Any:
-        namespace = self._remote_namespaces.get(top)
-        if namespace is None:
-            namespace = RemoteNamespace(self.instance, top, f"{self.prefix}.__remotes__.{top}")
-            self._remote_namespaces[top] = namespace
-        if not rest:
+        with federation_lock:
+            self._check_live()
+            namespace = self._remote_namespaces.get(top)
+            if namespace is None:
+                namespace = RemoteNamespace(self, top, f"{self.prefix}.__remotes__.{top}")
+                self._remote_namespaces[top] = namespace
+            if not rest:
+                return namespace
+            module = self.instance.load_remote(f"{top}/{rest.replace('.', '/')}")
+            if fromlist:
+                return module
+            parent = namespace
+            request = top
+            parts = rest.split(".")
+            for part in parts[:-1]:
+                request = f"{request}/{part}"
+                child = vars(parent).get(part)
+                if not isinstance(child, ModuleType):
+                    child = RemoteNamespace(self, request, f"{parent.__name__}.{part}")
+                    vars(parent)[part] = child
+                parent = child
+            vars(parent)[parts[-1]] = module
             return namespace
-        module = self.instance.load_remote(f"{top}/{rest.replace('.', '/')}")
-        if "." not in rest:
-            namespace.__dict__[rest] = module
-        return module if fromlist else namespace
 
     def _import_shared(self, top: str, rest: str, fromlist: Any) -> Any:
         top_module = self._consume(top)

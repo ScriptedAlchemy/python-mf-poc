@@ -70,3 +70,10 @@ class Source:
         except OSError as exc:
             name = self.remote_info.name if self.remote_info else ""
             coded_error(code, {"remoteName": name, "resourceUrl": str(path)}, f"{type(exc).__name__}: {exc}")
+
+    def resolve_entry(self, entry: str) -> str:
+        if is_url(entry) or entry.startswith("file://"):
+            return entry
+        if is_url(self.base):
+            return urllib.parse.urljoin(self.base, entry)
+        return str((Path(self.base) / entry).resolve())
