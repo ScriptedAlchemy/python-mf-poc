@@ -322,8 +322,13 @@ class RemoteHandler:
         entry = module.remote_entry_exports
         key = get_remote_entry_unique_key(module.remote_info)
         peers = [cached for instance in instances for cached in instance.module_cache.values()]
-        if not any(get_remote_entry_unique_key(peer.remote_info) == key for peer in peers):
-            GLOBAL_LOADING.pop(key, None)
+        loading = GLOBAL_LOADING.get(key)
+        if loading is not None and (
+            (entry is not None and loading.fulfilled_value is entry)
+            or not any(get_remote_entry_unique_key(peer.remote_info) == key for peer in peers)
+        ):
+            # The address now means "the next load", while peers keep the object they hold.
+            del GLOBAL_LOADING[key]
         if entry is None or any(peer.remote_entry_exports is entry for peer in peers):
             return
 

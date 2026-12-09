@@ -43,6 +43,10 @@ class Loading:
     def settled(self) -> bool:
         return self._state in ("fulfilled", "rejected")
 
+    @property
+    def fulfilled_value(self) -> Any:
+        return self._value if self._state == "fulfilled" else None
+
     def result(self) -> Any:
         if self._state == "fulfilled":
             return self._value
