@@ -531,7 +531,11 @@ def shared():
 
 def real():
     import json
-    return import_module('json') is json, import_module('json.decoder') is json.decoder
+    return (
+        import_module('json') is json,
+        import_module('json.decoder') is json.decoder,
+        import_module('.decoder', 'json') is json.decoder,
+    )
 
 def same_module_as_the_import_statement():
     import leaf, pkg.deep
@@ -603,7 +607,7 @@ def test_import_module_resolves_shared_packages(importlib_user):
 
 
 def test_import_module_falls_back_to_the_real_import_system(importlib_user):
-    assert importlib_user.real() == (True, True)
+    assert importlib_user.real() == (True, True, True)
 
 
 def test_the_rest_of_importlib_keeps_working_in_a_container(importlib_user):

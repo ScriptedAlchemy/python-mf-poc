@@ -144,12 +144,17 @@ class ContainerImportlib(ModuleType):
         return getattr(importlib, attr)
 
     def import_module(self, name: str, package: str | None = None) -> ModuleType:
-        level = len(name) - len(name.lstrip("."))
-        if level and not package:
+        scope = self._mf_scope
+        if not name.startswith("."):
+            importer = sys._getframe(1).f_globals.get("__name__", "")
+            # A fromlist makes __import__ return the named module instead of its top-level package.
+            return scope._import(name, {"__name__": importer}, None, ("__name__",))
+        if not package:
             raise TypeError(f"the 'package' argument is required to perform a relative import for {name!r}")
-        importer = sys._getframe(1).f_globals.get("__name__", "")
-        # A fromlist makes __import__ return the named module instead of its top-level package.
-        return self._mf_scope._import(name[level:], {"__name__": importer, "__package__": package}, None, ("__name__",), level)
+        absolute = importlib.util.resolve_name(name, package)
+        if absolute.startswith(scope._inside):
+            return scope.require(absolute[len(scope._inside) :])
+        return importlib.import_module(absolute)
 
 
 class ContainerScope:
