@@ -369,31 +369,12 @@ class Module:
                     return factory()
 
             return deferred
-        loader.before_execute_factory.emit(
-            {"id": id, "expose": expose, "module_info": self.remote_info, "load_factory": load_factory, "origin": self.host}
-        )
+        context = {"id": id, "expose": expose, "module_info": self.remote_info, "load_factory": load_factory, "origin": self.host}
+        loader.before_execute_factory.emit(dict(context))
         try:
             content = factory()
+            loader.after_execute_factory.emit({**context, "expose_module": content})
         except Exception as execute_error:
-            loader.after_execute_factory.emit(
-                {
-                    "id": id,
-                    "expose": expose,
-                    "module_info": self.remote_info,
-                    "load_factory": load_factory,
-                    "error": execute_error,
-                    "origin": self.host,
-                }
-            )
+            loader.after_execute_factory.emit({**context, "error": execute_error})
             raise
-        loader.after_execute_factory.emit(
-            {
-                "id": id,
-                "expose": expose,
-                "module_info": self.remote_info,
-                "load_factory": load_factory,
-                "expose_module": content,
-                "origin": self.host,
-            }
-        )
         return content
