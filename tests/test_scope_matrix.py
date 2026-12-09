@@ -10,6 +10,7 @@ names as the containers' private ones.
 import asyncio
 import importlib
 import json
+import linecache
 import pickle
 import sys
 import threading
@@ -427,3 +428,41 @@ def test_native_qualified_import_can_see_a_module_still_executing(tmp_path, monk
             sync.finish.set()
         assert running.result(timeout=5) is observed
     assert observed.Result().value == 7
+
+
+def test_release_drops_source_lines_only_after_the_last_scope_using_that_origin(tmp_path):
+    entry = write_import_fixture(
+        tmp_path / "source",
+        {"widget.py": "VALUE = 7\n"},
+        {"./widget": "widget"},
+        name="source",
+    )
+    first, second = (
+        create_instance({"name": alias, "remotes": [Remote(alias, str(entry))]})
+        for alias in ("first", "second")
+    )
+    one = first.load_remote("first/widget")
+    two = second.load_remote("second/widget")
+    assert one is not two and one.__file__ == two.__file__
+    assert linecache.getline(one.__file__, 1) == "VALUE = 7\n"
+
+    first.register_remotes([Remote("first", str(entry))], force=True)
+    assert linecache.getline(two.__file__, 1) == "VALUE = 7\n"
+    second.register_remotes([Remote("second", str(entry))], force=True)
+    assert two.__file__ not in linecache.cache
+
+
+def test_released_qualified_names_are_never_reassigned(tmp_path):
+    entry = write_import_fixture(tmp_path / "source", {"widget.py": "class Model: pass"}, {"./widget": "widget"}, name="class")
+    host = create_instance({"name": "host", "remotes": [Remote("remote", str(entry))]})
+    old = host.load_remote("remote/widget")
+    old_value = pickle.dumps(old.Model())
+    namespace = {}
+    exec(f"import {old.__name__}\nresult = {old.__name__}", namespace)
+    assert namespace["result"] is old
+
+    host.register_remotes([Remote("remote", str(entry))], force=True)
+    new = host.load_remote("remote/widget")
+    assert new.__name__ != old.__name__
+    with pytest.raises(ImportError):
+        pickle.loads(old_value)
