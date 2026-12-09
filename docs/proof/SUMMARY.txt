@@ -1,8 +1,11 @@
-module-federation step-2 proof
-==============================
+module-federation step-2 proof (rename)
+=======================================
 
 Base branch for PR: cursor/python-mf-baseline-4dfa (step 1)
-Package: module-federation (CLI: federation)
+Package: module-federation
+Import: module_federation
+CLI: federation
+Config table: [tool.federation] (unchanged)
 
 Commands:
   pip install -e .
@@ -12,10 +15,10 @@ Commands:
   python3 -m unittest tests.test_e2e -v
 
 Key host-run.log lines:
-  [host] init ok; shared mathutil INSTANCE_ID=mathutil-host-1.1.0 id=139800334412560
+  [host] init ok; shared mathutil INSTANCE_ID=mathutil-host-1.1.0 id=139892415348496
   [host] get(remote_app, remote.widget) ok
   [host] widget.render() => 'widget(add=5, mul=20, math=mathutil-host-1.1.0)'
-  [remote via widget] mathutil INSTANCE_ID=mathutil-host-1.1.0 id=139800334412560
+  [remote via widget] mathutil INSTANCE_ID=mathutil-host-1.1.0 id=139892415348496
   [proof] shared mathutil deduped to ONE instance: True
 
 Entry points after pip install -e ./examples/host:
