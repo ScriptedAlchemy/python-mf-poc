@@ -177,6 +177,25 @@ def test_remote_peer_keeps_the_same_entry_until_last_removal(tmp_path):
     assert not scoped_names(widget)
 
 
+def test_force_with_the_same_entry_reloads_while_a_peer_holds_the_old_build(tmp_path):
+    remote = manifest_remote(tmp_path / "app", "old")
+    first, peer = (create_instance({"name": name, "remotes": [remote]}) for name in ("first", "peer"))
+    widget = first.load_remote("app/widget")
+    assert peer.load_remote("app/widget") is widget
+    assert widget.later() == "old"
+
+    (tmp_path / "app" / "private_dependency.py").write_text("VALUE = 'new'\n")
+    first.register_remotes([Remote("app", remote.entry)], force=True)
+
+    rebuilt = first.load_remote("app/widget")
+    assert rebuilt is not widget
+    assert rebuilt.later() == "new"
+    assert peer.load_remote("app/widget") is widget
+    assert widget.later() == "old"
+    late = create_instance({"name": "late", "remotes": [remote]})
+    assert late.load_remote("app/widget") is rebuilt
+
+
 def test_nested_remote_cache_releases_its_dependencies(tmp_path):
     catalog = manifest_remote(tmp_path / "catalog", "catalog")
     checkout_root = tmp_path / "checkout"
