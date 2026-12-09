@@ -1,0 +1,9 @@
+[tool.federation]
+name = "recommendations"
+version = "1.0.0"
+
+[tool.federation.exposes]
+"./routes" = "routes"
+
+[tool.federation.shared]
+fastapi = { import = false, singleton = true }

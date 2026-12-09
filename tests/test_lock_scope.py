@@ -115,8 +115,8 @@ def test_fetches_and_container_modules_and_shared_packages_run_outside_the_feder
         shared=[ManifestShared("bundledlib", "1.0.0", "bundled"), ManifestShared("mf_lock_installed", "1.0.0", "installed")],
     )
 
-    def fetch(url, init, remote_info, context):
-        held.note(f"fetch {context['resource_type']}")
+    def fetch(args):
+        held.note(f"fetch {args['resource_context']['resource_type']}")
 
     server, base = serve_in_thread(tmp_path)
     try:

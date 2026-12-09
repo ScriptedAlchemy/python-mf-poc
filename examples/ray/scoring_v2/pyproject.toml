@@ -1,0 +1,9 @@
+[tool.federation]
+name = "scoring"
+version = "2.0.0"
+
+[tool.federation.exposes]
+"./model" = "model"
+
+[tool.federation.remotes]
+warehouse = "../warehouse/mf-manifest.json"

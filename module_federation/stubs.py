@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+import sys
 from importlib.util import resolve_name
 from keyword import iskeyword
 from pathlib import Path
@@ -11,7 +12,7 @@ from tempfile import TemporaryDirectory
 
 from .config import FederationConfig
 from .container.manifest import Manifest
-from .container.source import ArchivedSources, load_sources, resolve_entry
+from .container.source import ArchivedSources, load_sources
 from .runtime.core import ModuleFederation
 from .runtime.module import get_remote_info
 
@@ -33,7 +34,20 @@ def _docstring(body: list[ast.stmt]) -> list[ast.stmt]:
     return []
 
 
-def _declarations(body: list[ast.stmt]) -> list[ast.stmt]:
+def _typing_names(tree: ast.Module) -> dict[str, str]:
+    declarations = {"TypeAlias", "TypeVar", "ParamSpec", "TypeVarTuple", "NewType", "TypedDict", "NamedTuple"}
+    names = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module in ("typing", "typing_extensions"):
+            names.update((name.asname or name.name, name.name) for name in node.names if name.name in declarations)
+        elif isinstance(node, ast.Import):
+            for name in node.names:
+                if name.name in ("typing", "typing_extensions"):
+                    names.update((f"{name.asname or name.name}.{decl}", decl) for decl in declarations)
+    return names
+
+
+def _declarations(body: list[ast.stmt], typing_names: dict[str, str]) -> list[ast.stmt]:
     kept = _docstring(body)
     for node in body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -41,22 +55,30 @@ def _declarations(body: list[ast.stmt]) -> list[ast.stmt]:
             node.args.defaults = [ast.Constant(value=Ellipsis) for _ in node.args.defaults]
             node.args.kw_defaults = [None if value is None else ast.Constant(value=Ellipsis) for value in node.args.kw_defaults]
         elif isinstance(node, ast.ClassDef):
-            node.body = _declarations(node.body) or [_ellipsis()]
+            node.body = _declarations(node.body, typing_names) or [_ellipsis()]
         elif isinstance(node, ast.AnnAssign):
-            if node.value is not None and not (isinstance(node.target, ast.Name) and node.target.id == "__all__"):
+            is_alias = typing_names.get(ast.unparse(node.annotation)) == "TypeAlias"
+            if node.value is not None and not is_alias and not (isinstance(node.target, ast.Name) and node.target.id == "__all__"):
                 node.value = ast.Constant(value=Ellipsis)
         elif isinstance(node, ast.If):
-            node.body = _declarations(node.body)
-            node.orelse = _declarations(node.orelse)
+            node.body = _declarations(node.body, typing_names)
+            node.orelse = _declarations(node.orelse, typing_names)
             if not node.body and not node.orelse:
                 continue
             node.body = node.body or [_ellipsis()]
         elif isinstance(node, ast.Assign):
             if not all(isinstance(target, ast.Name) for target in node.targets):
                 continue
-            if not any(isinstance(target, ast.Name) and target.id == "__all__" for target in node.targets):
+            # Unannotated assignments like SKU = str and Items = list[SKU] can define types.
+            alias_expr = isinstance(node.value, (ast.Name, ast.Attribute, ast.Subscript)) or (
+                isinstance(node.value, ast.BinOp) and isinstance(node.value.op, ast.BitOr)
+            )
+            declaration = isinstance(node.value, ast.Call) and ast.unparse(node.value.func) in typing_names
+            if not alias_expr and not declaration and not any(isinstance(target, ast.Name) and target.id == "__all__" for target in node.targets):
                 node.value = ast.Constant(value=Ellipsis)
-        elif not isinstance(node, (ast.Import, ast.ImportFrom)):
+        elif not isinstance(node, (ast.Import, ast.ImportFrom)) and not (
+            sys.version_info >= (3, 12) and isinstance(node, ast.TypeAlias)
+        ):
             continue
         kept.append(node)
     return kept
@@ -156,7 +178,7 @@ def _write_remote(directory: Path, namespace: str, manifest: Manifest, source: A
         if module.file is not None:
             text, origin = source.read(module.file)
             tree = ast.parse(text, filename=origin)
-            tree.body = _declarations(tree.body)
+            tree.body = _declarations(tree.body, _typing_names(tree))
             package = name if module.package else name.rpartition(".")[0]
             transformer.package = f"{prefix}.{package}" if package else prefix
             stub = ast.unparse(ast.fix_missing_locations(transformer.visit(tree))) + "\n"
@@ -173,14 +195,13 @@ def generate_types(config: FederationConfig, overrides: dict[str, str]) -> Path:
         stage = Path(directory) / "output"
         stage.mkdir()
         names: set[str] = set()
-        for remote in config.configured_remotes(overrides):
+        for remote in config.resolved_remotes(overrides):
             namespace = remote.alias or remote.name
             _valid_parts([namespace], f"Remote {namespace!r}")
             if namespace.casefold() in names:
                 raise ValueError(f"Duplicate remote import name {namespace!r}")
             names.add(namespace.casefold())
-            location = resolve_entry(str(config.root / "pyproject.toml"), remote.entry)
-            manifest, source = load_sources(location, origin, get_remote_info(remote))
+            manifest, source = load_sources(remote.entry, origin, get_remote_info(remote))
             with source.archive:
                 _write_remote(stage, namespace, manifest, source)
         if output.exists():

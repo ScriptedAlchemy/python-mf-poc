@@ -16,7 +16,7 @@ from .errors import (
     assert_,
     coded_error,
 )
-from .global_state import GLOBAL_LOADING, federation_lock
+from .global_state import GLOBAL_LOADING, EntryLoading, ScopedEntry, federation_lock
 from .types import (
     DEFAULT_SCOPE,
     CircularLoading,
@@ -83,7 +83,13 @@ def _load_module_entry(remote_info: RemoteInfo) -> RemoteEntryExports:
     return target
 
 
-def _load_entry(origin: ModuleFederation, remote_info: RemoteInfo, resource_context: Any, in_error_handling: bool) -> Any:
+def _load_entry(
+    origin: ModuleFederation,
+    remote_info: RemoteInfo,
+    resource_context: Any,
+    in_error_handling: bool,
+    loading: EntryLoading,
+) -> Any:
     loader_hook = origin.loader_hook.lifecycle
     try:
         res = origin.remote_handler.hooks.lifecycle.load_entry.emit(
@@ -105,7 +111,7 @@ def _load_entry(origin: ModuleFederation, remote_info: RemoteInfo, resource_cont
             res = _load_module_entry(remote_info)
         loader_hook.after_load_entry.emit(
             {
-                "origin": origin, "remote_info": remote_info, "remote_entry_exports": res,
+                "origin": origin, "remote_info": remote_info, "remote_entry_exports": _bind_entry(res, origin, remote_info),
                 "resource_context": resource_context, "error": None, "recovered": False, "cached": False,
             }
         )
@@ -113,14 +119,22 @@ def _load_entry(origin: ModuleFederation, remote_info: RemoteInfo, resource_cont
     except Exception as load_error:
         is_load_error = isinstance(load_error, FederationError) and (load_error.retry_entry or load_error.code == RUNTIME_008)
         if is_load_error and not in_error_handling:
+            retries: list[tuple[RemoteEntryExports, ScopedEntry]] = []
+
+            def retry_entry(**kwargs: Any) -> RemoteEntryExports:
+                entry, cached = _get_remote_entry(**kwargs, _retry_from=loading)
+                if isinstance(cached, ScopedEntry):
+                    retries.append((entry, cached))
+                return entry
+
             recovered = loader_hook.load_entry_error.emit(
                 {
-                    "get_remote_entry": lambda **kw: get_remote_entry(**kw, _in_error_handling=True),
+                    "get_remote_entry": retry_entry,
                     "origin": origin,
                     "remote_info": remote_info,
                     "remote_entry_exports": None,
                     "global_loading": GLOBAL_LOADING,
-                    "unique_key": get_remote_entry_unique_key(remote_info),
+                    "unique_key": loading.key,
                     "resource_context": resource_context,
                 }
             )
@@ -136,7 +150,7 @@ def _load_entry(origin: ModuleFederation, remote_info: RemoteInfo, resource_cont
                         "cached": False,
                     }
                 )
-                return recovered
+                return next((cached for entry, cached in retries if entry is recovered), recovered)
         loader_hook.after_load_entry.emit(
             {
                 "origin": origin, "remote_info": remote_info, "resource_context": resource_context,
@@ -146,14 +160,20 @@ def _load_entry(origin: ModuleFederation, remote_info: RemoteInfo, resource_cont
         raise
 
 
-def get_remote_entry(
+def _bind_entry(entry: Any, origin: ModuleFederation, remote_info: RemoteInfo) -> RemoteEntryExports:
+    return entry.get(origin, remote_info) if isinstance(entry, ScopedEntry) else entry
+
+
+def _get_remote_entry(
     origin: ModuleFederation,
     remote_info: RemoteInfo,
     remote_entry_exports: RemoteEntryExports | None = None,
     resource_context: Any = None,
-    _in_error_handling: bool = False,
-) -> RemoteEntryExports:
-    """One load per (remote name, entry) for the whole process, like ``globalLoading``."""
+    *,
+    _retry_from: EntryLoading | None = None,
+    _module: Module | None = None,
+) -> tuple[RemoteEntryExports, Any]:
+    """Get the bound entry and the value shared across addresses in ``globalLoading``."""
     if not js_falsy(remote_entry_exports):
         origin.loader_hook.lifecycle.after_load_entry.emit(
             {
@@ -166,13 +186,13 @@ def get_remote_entry(
                 "recovered": False,
             }
         )
-        return remote_entry_exports
+        return remote_entry_exports, None
 
     key = get_remote_entry_unique_key(remote_info)
 
     def load() -> Any:
         try:
-            return _load_entry(origin, remote_info, resource_context, _in_error_handling)
+            return _load_entry(origin, remote_info, resource_context, _retry_from is not None, acquisition)
         except BaseException:
             # A rejected load is dropped so a later call can retry; only this
             # attempt's own record is removed, never a newer one.
@@ -183,14 +203,23 @@ def get_remote_entry(
 
     with federation_lock:
         loading = GLOBAL_LOADING.get(key)
+        publish = _retry_from is None or GLOBAL_LOADING.get(_retry_from.key) is _retry_from
         if loading is None:
-            loading = GLOBAL_LOADING[key] = Loading(load)
+            loading = acquisition = EntryLoading(key, load)
+            if publish:
+                GLOBAL_LOADING[key] = loading
             _loading_origins[loading] = origin
+        if _retry_from is not None and publish:
+            _retry_from.fallbacks[key] = loading
+        if _module is not None:
+            _module._entry_loading = loading
         started_here = _loading_origins.get(loading) is origin
     if started_here:
-        return loading.result()
+        cached = loading.result()
+        return _bind_entry(cached, origin, remote_info), cached
     try:
-        result = loading.result()
+        cached = loading.result()
+        result = _bind_entry(cached, origin, remote_info)
     except BaseException as load_error:
         origin.loader_hook.lifecycle.after_load_entry.emit(
             {
@@ -205,25 +234,25 @@ def get_remote_entry(
             "resource_context": resource_context, "error": None, "recovered": False, "cached": True,
         }
     )
-    return result
+    return result, cached
 
 
 def create_remote_entry_init_options(
     remote_info: RemoteInfo, host_share_scope_map: ShareScopeMap, raw_init_scope: InitScope | None = None
 ) -> tuple[RemoteEntryInitOptions, ShareScope, InitScope]:
-    share_scope = remote_info.share_scope
-    keys = list(share_scope) if isinstance(share_scope, list) else [share_scope]
-    if not keys:
-        keys.append(DEFAULT_SCOPE)
-    for key in keys:
-        if js_falsy(host_share_scope_map.get(key)):
-            host_share_scope_map[key] = {}
+    scope_keys = remote_info.share_scope or DEFAULT_SCOPE
+    keys = list(scope_keys) if isinstance(scope_keys, list) else [scope_keys]
+    with federation_lock:
+        for key in keys:
+            if js_falsy(host_share_scope_map.get(key)):
+                host_share_scope_map[key] = {}
+        scope = host_share_scope_map[keys[0]]
     options = RemoteEntryInitOptions(
         version=remote_info.version or "",
-        share_scope_keys=keys if isinstance(share_scope, list) else (DEFAULT_SCOPE if js_falsy(share_scope) else share_scope),
+        share_scope_keys=keys if isinstance(remote_info.share_scope, list) else keys[0],
         share_scope_map=host_share_scope_map,
     )
-    return options, host_share_scope_map[keys[0]], raw_init_scope if raw_init_scope is not None else []
+    return options, scope, raw_init_scope if raw_init_scope is not None else []
 
 
 class Module:
@@ -233,6 +262,9 @@ class Module:
         self.inited = False
         self._init: Loading | None = None
         self.remote_entry_exports: RemoteEntryExports | None = None
+        self.injected = False
+        self._entry_loading: Loading | None = None
+        self._entry_cache_value: ScopedEntry | RemoteEntryExports | None = None
         self.lib: RemoteEntryExports | None = None
 
     def get_entry(self, expose: str | None = None, resource_context: Any = None) -> RemoteEntryExports:
@@ -243,14 +275,18 @@ class Module:
             "url": self.remote_info.entry,
             "expose": expose,
         }
-        entry = get_remote_entry(
+        entry, cached = _get_remote_entry(
             origin=self.host,
             remote_info=self.remote_info,
             remote_entry_exports=self.remote_entry_exports,
             resource_context=context,
+            _module=self,
         )
         assert_(not js_falsy(entry), f"remoteEntryExports is undefined \n {self.remote_info}")
-        self.remote_entry_exports = entry
+        with federation_lock:
+            self.remote_entry_exports = entry
+            if cached is not None:
+                self._entry_cache_value = cached
         return entry
 
     @property

@@ -1,5 +1,7 @@
 """Port of runtime-core __tests__/hooks.spec.ts (browser script/link/preload-asset cases skipped)."""
 
+from dataclasses import replace
+
 from module_federation import ModuleFederation, Remote
 from support import StaticContainer
 
@@ -51,6 +53,79 @@ def test_core_hooks_args():
     assert seen["on_load"]["expose"] == "./add"
     assert seen["on_load"]["origin"] is gm
     assert module(1, 2, 3, 4, 5) == 15
+
+
+def test_before_register_remote_uses_the_replacement_for_registration_and_force():
+    registered = []
+
+    def before_register_remote(args):
+        return {**args, "remote": replace(args["remote"], name="app", alias="published")}
+
+    host = ModuleFederation({
+        "name": "host", "remotes": [Remote("configured", MAIN, type="module")],
+        "plugins": [{
+            "name": "rewrite-registration", "before_register_remote": before_register_remote,
+            "register_remote": lambda args: registered.append(args["remote"]),
+        }],
+    })
+    assert host.load_remote("published/add")(1, 2) == 3
+
+    replacement = StaticContainer({"./add": lambda: lambda *args: 10})
+    host.register_remotes([Remote("configured", replacement, type="module")], force=True)
+    assert host.load_remote("app/add")(1, 2) == 10
+    assert [remote.entry for remote in registered] == [MAIN, replacement]
+    assert host.options.remotes == [registered[-1]]
+
+
+def test_after_resolve_uses_returned_remote_info_for_loading_and_events():
+    entry = StaticContainer({"./add": lambda: lambda *args: 42})
+    seen = {}
+
+    def after_resolve(args):
+        info = seen["resolved"] = replace(args["remote_info"], entry=entry, type="module")
+        return {**args, "remote_info": info}
+
+    host = ModuleFederation({
+        "name": "host", "remotes": [Remote("app", MAIN, type="module")],
+        "plugins": [{
+            "name": "rewrite-entry", "after_resolve": after_resolve,
+            "on_load": lambda args: seen.update(options=args["options"]),
+            "after_load_remote": lambda args: seen.update(diagnostics=args["remote"]),
+        }],
+    })
+    host.preload_remote(["app"])
+    assert host.load_remote("app/add")(1, 2) == 42
+    assert seen["options"]["remote_info"] is seen["resolved"]
+    assert seen["diagnostics"] is seen["resolved"]
+
+
+def test_after_resolve_override_only_applies_to_the_matching_request():
+    replacement = StaticContainer({"./add": lambda: lambda *args: 42})
+
+    def after_resolve(args):
+        if args["expose"] == "./add":
+            return {**args, "remote_info": replace(args["remote_info"], entry=replacement)}
+
+    host = ModuleFederation({
+        "name": "host", "remotes": [Remote("app", MAIN, type="module")],
+        "plugins": [{"name": "route-add", "after_resolve": after_resolve}],
+    })
+    assert host.load_remote("app/add")(3, 2) == 42
+    assert host.load_remote("app/sub")(3, 2) == 1
+
+
+def test_after_resolve_can_replace_the_remote_without_rebuilding_its_info():
+    entry = StaticContainer({"./add": lambda: lambda *args: 42})
+    resolved = Remote("replacement", entry, type="module")
+
+    def after_resolve(args):
+        return {**args, "remote": resolved}
+
+    host = ModuleFederation({
+        "name": "host", "remotes": [Remote("app", MAIN, type="module")],
+        "plugins": [{"name": "rewrite-remote", "after_resolve": after_resolve}],
+    })
+    assert host.load_remote("app/add")(1, 2) == 42
 
 
 def test_load_entry_hook_supplies_the_entry():

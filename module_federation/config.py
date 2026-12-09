@@ -19,18 +19,19 @@ from difflib import get_close_matches
 from pathlib import Path
 from typing import Any, Literal
 
+from ._locations import resolve_entry
 from .runtime.plugin import instantiate_plugin
 from .runtime.types import Remote, ShareArgs, UserOptions
 
 ImportMode = Literal["installed", "bundled", False]
 
 _PEP440 = re.compile(
-    r"^\s*v?(?:\d+!)?(?P<release>\d+(?:\.\d+)*)"
-    r"(?:[-_.]?(?P<pre>a|b|c|rc|alpha|beta|pre|preview)[-_.]?(?P<pre_n>\d*))?"
-    r"(?:-\d+|[-_.]?(?:post|rev|r)[-_.]?\d*)?"
-    r"(?:[-_.]?(?P<dev>dev)[-_.]?(?P<dev_n>\d*))?"
-    r"(?:\+[a-z0-9]+(?:[-_.][a-z0-9]+)*)?\s*$",
-    re.IGNORECASE,
+    r"v?(?:(?P<epoch>[0-9]+)!)?(?P<release>[0-9]+(?:\.[0-9]+)*)"
+    r"(?:[-_.]?(?P<pre>alpha|beta|preview|pre|rc|a|b|c)[-_.]?(?P<pre_n>[0-9]*))?"
+    r"(?:-(?P<post_hyphen>[0-9]+)|[-_.]?(?:post|rev|r)[-_.]?(?P<post_n>[0-9]*))?"
+    r"(?:[-_.]?(?P<dev>dev)[-_.]?(?P<dev_n>[0-9]*))?"
+    r"(?:\+(?P<local>[a-z0-9]+(?:[-_.][a-z0-9]+)*))?",
+    re.IGNORECASE | re.ASCII,
 )
 _PRE = {"a": "a", "alpha": "a", "b": "b", "beta": "b", "c": "rc", "rc": "rc", "pre": "rc", "preview": "rc"}
 
@@ -94,7 +95,7 @@ def resolve_runtime_plugins(
 def semver_from_pep440(version: str) -> str:
     """``2.7`` -> ``2.7.0``, ``1.2.3.4`` -> ``1.2.3``, ``2.0rc1`` -> ``2.0.0-rc.1``,
     ``1.0.dev3`` -> ``1.0.0-dev.3``; epoch, post and local parts are dropped."""
-    match = _PEP440.match(version)
+    match = _PEP440.fullmatch(version.strip())
     if not match:
         raise ValueError(f"not a PEP 440 version: {version!r}")
     release = [int(p) for p in match["release"].split(".")][:3]
@@ -106,6 +107,27 @@ def semver_from_pep440(version: str) -> str:
         tags += ["dev", str(int(match["dev_n"] or 0))]
     core = ".".join(map(str, release))
     return f"{core}-{'.'.join(tags)}" if tags else core
+
+
+def _exact_pep440_key(version: str) -> tuple[object, ...] | None:
+    match = _PEP440.fullmatch(version.strip())
+    if match is None:
+        return None
+    release = [int(part) for part in match["release"].split(".")]
+    while release and release[-1] == 0:
+        release.pop()
+    pre = match["pre"]
+    post = match["post_hyphen"] or match["post_n"]
+    dev = match["dev_n"]
+    local = re.split(r"[-_.]", match["local"].lower()) if match["local"] else []
+    return (
+        int(match["epoch"] or 0),
+        tuple(release),
+        (_PRE[pre.lower()], int(match["pre_n"] or 0)) if pre else None,
+        None if post is None else int(post or 0),
+        None if dev is None else int(dev or 0),
+        tuple(int(part) if part.isdigit() else part for part in local),
+    )
 
 
 def installed_version(import_name: str, distribution: str | None = None) -> str | None:
@@ -189,6 +211,14 @@ class FederationConfig:
             configured[name] = replace(configured[name], entry=entry) if name in configured else Remote(name, entry)
         return list(configured.values())
 
+    def resolved_remotes(self, overrides: dict[str, str] | None = None) -> list[Remote]:
+        """Manifest entries for a local consumer. Builds retain deployment-relative entries."""
+        remotes = self.configured_remotes(overrides)
+        for remote in remotes:
+            if remote.type in (None, "manifest") and isinstance(remote.entry, str):
+                remote.entry = resolve_entry(str(self.root / "pyproject.toml"), remote.entry)
+        return remotes
+
     def user_options(self, remotes: dict[str, str] | None = None, plugins: list[Any] | None = None) -> UserOptions:
         """Options for a host process: remotes from config (overridable) and installed shares."""
         shared = {
@@ -202,7 +232,7 @@ class FederationConfig:
         return UserOptions(
             name=self.name,
             version=self.version,
-            remotes=self.configured_remotes(remotes),
+            remotes=self.resolved_remotes(remotes),
             shared=shared,
             share_strategy=self.share_strategy,  # type: ignore[arg-type]
             plugins=[*(plugins or []), *resolve_runtime_plugins(self.runtime_plugins)],
@@ -210,13 +240,24 @@ class FederationConfig:
 
 
 def _parse_shared(name: str, raw: Any) -> SharedSpec:
+    where = f"shared.{name}"
     if isinstance(raw, str):
         raw = {"requiredVersion": raw}
     if not isinstance(raw, dict):
-        raise TypeError(f"[tool.federation.shared.{name}] must be a table or a version range")
+        raise ValueError(f"[tool.federation.shared.{name}] must be a table or a version range")
     reject_unknown_fields(raw, SHARED_FIELDS, f"[tool.federation.shared.{name}]")
+    for key in ("version", "distribution"):
+        if key in raw and not isinstance(raw[key], str):
+            raise ValueError(f"{where}.{key} must be a string")
+    for key in ("singleton", "strictVersion", "eager"):
+        if key in raw and not isinstance(raw[key], bool):
+            raise ValueError(f"{where}.{key} must be a boolean")
+    required = raw.get("requiredVersion", False)
+    if required is not False and not isinstance(required, str):
+        raise ValueError(f"{where}.requiredVersion must be a version range or false")
+    _check_share_scope(raw, where)
     mode = raw.get("import", "installed")
-    if mode not in ("installed", "bundled", False):
+    if mode is not False and mode not in ("installed", "bundled"):
         raise ValueError(f'shared.{name}.import must be "installed", "bundled" or false, not {mode!r}')
     if mode == "bundled" and not raw.get("version"):
         raise ValueError(f"shared.{name}: a bundled share needs the version to vendor")
@@ -230,6 +271,13 @@ def _parse_shared(name: str, raw: Any) -> SharedSpec:
     )
 
 
+def _check_share_scope(table: dict[str, Any], where: str) -> None:
+    if "shareScope" in table:
+        scope = table["shareScope"]
+        if not isinstance(scope, str) and not (isinstance(scope, list) and all(isinstance(key, str) for key in scope)):
+            raise ValueError(f"{where}.shareScope must be a string or list of strings")
+
+
 def _parse_remote(name: str, value: Any) -> str | Remote:
     where = f"[tool.federation.remotes.{name}]"
     if isinstance(value, str):
@@ -237,6 +285,9 @@ def _parse_remote(name: str, value: Any) -> str | Remote:
     if not isinstance(value, dict):
         raise ValueError(f"{where} must be an entry string or table")
     reject_unknown_fields(value, REMOTE_FIELDS, where)
+    _check_share_scope(value, where)
+    if "alias" in value and not isinstance(value["alias"], str):
+        raise ValueError(f"{where}.alias must be a string")
     entry = value.get("entry")
     if not isinstance(entry, str) or not entry:
         raise ValueError(f"{where} requires an entry string")
@@ -244,7 +295,17 @@ def _parse_remote(name: str, value: Any) -> str | Remote:
 
 
 def parse_table(table: dict[str, Any], root: Path) -> FederationConfig:
+    if not isinstance(table, dict):
+        raise ValueError("[tool.federation] must be a table")
     reject_unknown_fields(table, FEDERATION_FIELDS, "[tool.federation]")
+    for section in ("remotes", "exposes", "shared"):
+        if section in table and not isinstance(table[section], dict):
+            raise ValueError(f"[tool.federation.{section}] must be a table")
+    _check_share_scope(table, "[tool.federation]")
+    if table.get("shareStrategy", "version-first") not in ("version-first", "loaded-first"):
+        raise ValueError("[tool.federation].shareStrategy must be version-first or loaded-first")
+    if "exclude" in table and not (isinstance(table["exclude"], list) and all(isinstance(p, str) for p in table["exclude"])):
+        raise ValueError("[tool.federation].exclude must be a list of patterns")
     if not table.get("name"):
         raise ValueError("[tool.federation] requires name")
     return FederationConfig(
@@ -267,7 +328,10 @@ def load_config(path: str | Path) -> FederationConfig:
     if path.is_dir():
         path = path / "pyproject.toml"
     data = tomllib.loads(path.read_text(encoding="utf-8"))
-    table = (data.get("tool") or {}).get("federation")
-    if not table:
+    tool = data.get("tool", {})
+    if not isinstance(tool, dict):
+        raise ValueError("[tool] must be a table")
+    table = tool.get("federation")
+    if table is None:
         raise ValueError(f"{path} has no [tool.federation] table")
     return parse_table(table, path.parent)

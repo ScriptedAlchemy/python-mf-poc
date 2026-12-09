@@ -20,11 +20,11 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "shell"))
 
 from module_federation import Remote  # noqa: E402
-from module_federation.build import build_project  # noqa: E402
-from module_federation.cli import main as federation_cli  # noqa: E402
+from module_federation.build import build, build_project  # noqa: E402
+from module_federation.config import load_config  # noqa: E402
 from module_federation.server import serve_in_thread  # noqa: E402
 
-REMOTES = ("catalog", "catalog_v2", "checkout", "checkout_v2", "reviews")
+REMOTES = ("catalog", "catalog_v2", "checkout", "checkout_v2", "reviews", "recommendations_live")
 
 
 @dataclass
@@ -51,12 +51,13 @@ def start_remotes(workdir: Path) -> Stack:
             stack.urls[name] = f"{base}mf-manifest.json"
         for name in REMOTES:
             if name == "checkout_v2":
-                status = federation_cli([
-                    "build", "--project", str(HERE / "checkout"), "--out", str(workdir / name),
-                    "--remote", f"catalog={stack.urls['catalog_v2']}",
-                ])
-                if status:
-                    raise RuntimeError("Building the checkout release against catalog v2 failed")
+                release = load_config(HERE / "checkout")
+                release.version = "2.0.0"
+                release.share_scope = ["default", "catalog-v2", "checkout-v2"]
+                release.shared["tabulate"].share_scope = "checkout-v2"
+                build(release, workdir / name, {"catalog": stack.urls["catalog_v2"]})
+            elif name == "recommendations_live":
+                build_project(HERE / "recommendations", workdir / name)
             else:
                 overrides = {"catalog": stack.urls["catalog"]} if name == "checkout" else None
                 build_project(HERE / name, workdir / name, overrides)
@@ -71,7 +72,10 @@ def shell_remotes(stack: Stack) -> dict[str, str]:
 
 
 def shell_releases(stack: Stack) -> dict[str, Remote]:
-    return {f"{name}-v2": Remote(name, stack.urls[f"{name}_v2"]) for name in ("catalog", "checkout")}
+    releases = {f"{name}-v2": Remote(name, stack.urls[f"{name}_v2"]) for name in ("catalog", "checkout")}
+    releases["reviews-preview"] = Remote("recommendations", stack.urls["reviews"])
+    releases["recommendations-v1"] = Remote("recommendations", stack.urls["recommendations_live"])
+    return releases
 
 
 @contextmanager
@@ -98,9 +102,12 @@ def running_shell(app):
                 raise RuntimeError("The storefront shell failed to stop")
 
 
-def _http(method: str, url: str, body: dict | None = None) -> tuple[int, str]:
+def _http(method: str, url: str, body: dict | None = None, *, key: str | None = None) -> tuple[int, str]:
     data = json.dumps(body).encode() if body is not None else None
-    request = urllib.request.Request(url, data=data, method=method, headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers["Idempotency-Key"] = key
+    request = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=10) as response:
             return response.status, response.read().decode()
@@ -111,7 +118,6 @@ def _http(method: str, url: str, body: dict | None = None) -> tuple[int, str]:
 def main() -> int:
     import pydantic
 
-    import module_federation
     from module_federation.plugins import observability, retry
     from module_federation.plugins.observability import ObservabilityEvent
     from module_federation.plugins.retry import RetryAttempt
@@ -125,6 +131,7 @@ def main() -> int:
         app = create_app(
             shell_remotes(stack),
             shell_releases(stack),
+            database=Path(tmp) / "orders.sqlite3",
             plugins=[
                 retry({"retry_times": 1, "retry_delay": 0, "on_retry": retries.append}),
                 observability({"on_event": events.append}),
@@ -132,83 +139,60 @@ def main() -> int:
         )
         federation = app.state.federation
         shell = resources.enter_context(running_shell(app))
-        order = {"items": [{"sku": "mug", "qty": 3}, {"sku": "rack", "qty": 1200}]}
+        order = {"items": [{"sku": "mug", "qty": 3}, {"sku": "tee", "qty": 2}]}
 
-        def show(method: str, path: str, body: dict | None = None, expected_status: int = 200) -> str:
-            status, text = _http(method, shell + path, body)
-            print(f"$ {method} {path} -> {status}\n{text}\n")
-            if status != expected_status:
-                raise RuntimeError(f"{method} {path} returned {status}, expected {expected_status}")
-            return text
+        def request(method, path, body=None, *, key=None, expected=200):
+            status, text = _http(method, shell + path, body, key=key)
+            print(f"{method} {path} -> {status}")
+            if status != expected:
+                raise RuntimeError(f"Expected {expected}, received {status}: {text}")
+            return json.loads(text)
 
-        print("== 1. one shell, routes from two remotes ==")
-        show("GET", "/catalog/products/mug")
-        show("POST", "/checkout/orders", order)
+        print("Place an order at the regular catalog price")
+        first = request("POST", "/checkout/orders", order, key="purchase-001")
+        assert first["subtotal_cents"] == 8600 and first["priced_by_catalog"] == ["1.0.0"]
+        print(f"Order {first['order_id']}: {first['subtotal_cents']} cents before tax")
 
-        print("== 2. one pydantic, models cross remote boundaries ==")
-        catalog_models = federation.load_remote("catalog/models")
-        product = federation.load_remote("catalog/pricing").product("rack")
+        catalog = request("GET", "/catalog/about")
+        checkout = request("GET", "/checkout/about")
+        assert catalog["pydantic_base_model_id"] == checkout["pydantic_base_model_id"] == id(pydantic.BaseModel)
+        assert (catalog["tabulate"], checkout["tabulate"]) == ("0.8.10", "0.10.0")
+        models = federation.load_remote("catalog/models")
+        product = federation.load_remote("catalog/pricing").product("mug")
+        assert federation.load_remote("checkout/models").OrderLine(product=product, qty=1).product is product
+        assert models.Product is type(product)
+        print(f"Shared Pydantic models, private tabulate versions {catalog['tabulate']} and {checkout['tabulate']}")
 
-        class Featured(pydantic.BaseModel):
-            product: catalog_models.Product
+        print("Reject a reviews release that requires Pydantic 1")
+        rejected = request("POST", "/admin/remotes", {"release": "reviews-preview"}, expected=409)
+        assert "pydantic" in rejected["detail"] and "^1.10.0" in rejected["detail"], rejected
+        assert request("POST", "/checkout/orders", order, key="purchase-001") == first
+        down = request("GET", "/recommendations/for/mug", expected=503)
+        assert down["remote"] == "recommendations/routes"
+        assert any(attempt["url"] == stack.down_url for attempt in retries)
+        assert any(event["event_name"] == "after_load_remote" and event["recovered"]
+                   and event["request_id"] == "recommendations/routes" for event in events)
 
-        print("catalog BaseModel is host BaseModel:", json.loads(show("GET", "/catalog/about"))["pydantic_base_model_id"] == id(pydantic.BaseModel))
-        print("checkout BaseModel is host BaseModel:", json.loads(show("GET", "/checkout/about"))["pydantic_base_model_id"] == id(pydantic.BaseModel))
-        print("host isinstance(catalog product, BaseModel):", isinstance(product, pydantic.BaseModel))
-        print("host model validates the catalog instance:", Featured(product=product).product is product, "\n")
+        request("POST", "/admin/remotes", {"release": "recommendations-v1"})
+        assert request("GET", "/recommendations/for/mug")["related"] == ["tee"]
+        assert request("GET", "/")["degraded"] == {}
 
-        print("== 3. each remote runs its own bundled tabulate ==")
-        show("GET", "/catalog/price-list")
-        show("POST", "/checkout/receipt", order)
+        print("Promote the sale catalog while checkout still quotes its pinned release")
+        request("POST", "/admin/remotes", {"release": "catalog-v2"})
+        assert request("GET", "/catalog/about")["sale_percent"] == 20
+        quote = request("POST", "/checkout/quotes", order)
+        assert quote["subtotal_cents"] == first["subtotal_cents"] and quote["priced_by_catalog"] == ["1.0.0"]
 
-        print("== 4. private modules stay private ==")
-        checkout_models = federation.load_remote("checkout/models")
-        print("catalog models module:", catalog_models.__name__)
-        print("checkout models module:", checkout_models.__name__)
-        print("distinct objects:", catalog_models is not checkout_models)
-        print("host sys.modules has models/settings/services:", [n for n in ("models", "settings", "services") if n in sys.modules], "\n")
-
-        print("== 5. hot swap catalog to v2 without a restart ==")
-        old_catalog = catalog_models.__package__
-        show("POST", "/admin/remotes", {"release": "catalog-v2"})
-        show("GET", "/catalog/about")
-        show("GET", "/catalog/price-list")
-        show("POST", "/checkout/orders", order)
-        print("catalog v1 namespace still loaded:", old_catalog in sys.modules, "\n")
-
-        print("== 6. swap checkout to the release built against catalog v2 ==")
-        show("POST", "/admin/remotes", {"release": "checkout-v2"})
-        show("POST", "/checkout/orders", order)
-        print("catalog v1 namespace still loaded:", old_catalog in sys.modules, "\n")
-
-        print("== 7. a remote that is down degrades through error_load_remote ==")
-        show("GET", "/recommendations/for/mug", expected_status=503)
-        for attempt in retries:
-            if attempt["url"] == stack.down_url:
-                print(f"retry-plugin attempt {attempt['times']} for the recommendations manifest")
-                break
-        degraded = next(
-            event for event in events
-            if event["event_name"] == "after_load_remote" and event["request_id"] == "recommendations/routes"
-        )
-        print(f"observability-plugin {degraded['request_id']} recovered={degraded['recovered']} code={degraded['error_code']}")
-        completed = next(
-            event for event in events
-            if event["event_name"] == "after_load_remote" and event["request_id"] == "catalog/routes"
-        )
-        same_trace = [event["event_name"] for event in events if event["trace_id"] == completed["trace_id"]]
-        print(f"observability-plugin {completed['request_id']} in {completed['duration']:.1f} ms: {', '.join(same_trace)}")
-        print("fetched by the shell's fetch hook:")
-        for url, resource_type in app.state.plugin.fetched:
-            print(f"  {resource_type:8} {url}")
-        print()
-
-        print("== 8. a strictVersion conflict fails loudly with the MF runtime error ==")
-        federation.register_remotes([Remote(name="reviews", entry=stack.urls["reviews"])])
-        try:
-            federation.load_remote("reviews/routes")
-        except module_federation.FederationError as exc:
-            print(f"FederationError: {exc}")
+        print("Promote checkout, then replay the original purchase after a client timeout")
+        request("POST", "/admin/remotes", {"release": "checkout-v2"})
+        assert request("GET", "/checkout/about")["catalog_models_module"] == request("GET", "/catalog/about")["models_module"]
+        replay = request("POST", "/checkout/orders", order, key="purchase-001")
+        assert replay == first
+        sale = request("POST", "/checkout/orders", order, key="purchase-002")
+        assert sale["order_id"] != first["order_id"]
+        assert sale["subtotal_cents"] == 6880 and sale["priced_by_catalog"] == ["2.0.0"]
+        print(f"Replayed order {replay['order_id']}: {replay['subtotal_cents']} cents; "
+              f"new order {sale['order_id']}: {sale['subtotal_cents']} cents before tax")
 
     return 0
 

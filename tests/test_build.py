@@ -9,6 +9,7 @@ from zipfile import ZipFile
 import pytest
 
 from module_federation import FederationError, Remote, create_instance
+from module_federation import build as builder
 from module_federation.build import BuildError, build_project
 from module_federation.cli import main
 from module_federation.config import share_installed
@@ -75,6 +76,166 @@ def test_a_missing_expose_module_fails_the_build(tmp_path):
         build_project(write_project(tmp_path, {"./nope": "nope"}))
 
 
+def test_bundle_reads_distribution_files_from_a_zip(tmp_path, monkeypatch):
+    wheel = tmp_path / "zipped_dep-1.0-py3-none-any.whl"
+    with ZipFile(wheel, "w") as archive:
+        archive.writestr("zipped_dep.py", "VALUE = 42\n")
+        archive.writestr("zipped_dep-1.0.dist-info/METADATA", "Name: zipped-dep\nVersion: 1.0\n")
+        archive.writestr("zipped_dep-1.0.dist-info/RECORD", "zipped_dep.py,,\n")
+    monkeypatch.syspath_prepend(str(wheel))
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.federation]\nname="provider"\n[tool.federation.exposes]\n"./dep"="zipped_dep"\n'
+        '[tool.federation.shared]\nzipped_dep={import="bundled",version="1.0",distribution="zipped-dep"}\n'
+    )
+    entry = build_project(tmp_path) / "mf-manifest.json"
+    host = create_instance({"name": "shop", "remotes": [Remote("provider", str(entry))]})
+    assert host.load_remote("provider/dep").VALUE == 42
+
+
+@pytest.mark.parametrize(
+    ("files", "conflict"),
+    [
+        (["iniconfig/__init__.py", "api.py"], r"archive path 'api\.py'"),
+        (["iniconfig/__init__.py", "stock/__init__.py"], r"archive path 'stock/__init__\.py'"),
+        (["iniconfig/__init__.py", "api/__init__.py"], r"module 'api'"),
+        (["iniconfig/__init__.py", "stock.py"], r"module 'stock'"),
+        (["iniconfig/__init__.py", "api/extra.py"], r"module 'api'"),
+        (["iniconfig/__init__.py", "stock"], r"archive paths 'stock' and 'stock/__init__\.py'"),
+        (["iniconfig/__init__.py", "__federation__.py"], r"reserved module '__federation__'"),
+        (["iniconfig/__init__.py", "__federation__/helper.py"], r"reserved module '__federation__'"),
+        (["unrelated.py"], r"does not provide the module 'iniconfig'"),
+    ],
+)
+def test_vendored_files_cannot_replace_project_or_generated_sources(tmp_path, monkeypatch, files, conflict):
+    project = write_project(tmp_path)
+    admin = tmp_path / ".vendor"
+    monkeypatch.setattr(builder, "vendor", lambda spec, cache: [(admin / rel, rel) for rel in files])
+    with pytest.raises(BuildError, match=conflict):
+        build_project(project)
+    assert not (project / "dist").exists()
+
+
+@pytest.mark.parametrize("file", ["__federation__.py", "__federation__/__init__.py", "__federation__/helper.py"])
+def test_project_cannot_define_the_generated_module(tmp_path, file):
+    project = write_project(tmp_path)
+    path = project / file
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch()
+    with pytest.raises(BuildError, match="reserved module '__federation__'"):
+        build_project(project)
+
+
+@pytest.mark.parametrize("same_source", [False, True])
+def test_overlapping_vendored_distributions_cannot_replace_each_other(tmp_path, monkeypatch, same_source):
+    project = write_project(tmp_path)
+    config = project / "pyproject.toml"
+    config.write_text(config.read_text() + 'other = { import = "bundled", version = "1" }\n')
+
+    def vendor(spec, cache):
+        root = tmp_path / ".vendor" / spec.name
+        data = (root.parent if same_source else root) / "data.txt"
+        return [(root / f"{spec.name}.py", f"{spec.name}.py"), (data, "data.txt")]
+
+    monkeypatch.setattr(builder, "vendor", vendor)
+    with pytest.raises(BuildError, match="Conflicting archive path 'data.txt'"):
+        build_project(project)
+
+
+@pytest.mark.parametrize(
+    ("installed", "requested", "wire_version"),
+    [
+        ("1.0", "1.0.0", "1.0.0"),
+        ("1!2.0rc1.post0.dev0+linux.1", "v01!02.0.0-preview_01-r-dev+LINUX-01", "2.0.0-rc.1.dev.0"),
+    ],
+)
+def test_bundling_matches_equivalent_installed_versions_without_pip(tmp_path, monkeypatch, installed, requested, wire_version):
+    site = tmp_path / ".site"
+    metadata = site / "example_share-1.0.dist-info"
+    metadata.mkdir(parents=True)
+    (metadata / "METADATA").write_text(f"Name: example-share\nVersion: {installed}\n")
+    (metadata / "RECORD").write_text("example_share.py,,\n")
+    (site / "example_share.py").write_text("VALUE = 7\n")
+    monkeypatch.syspath_prepend(str(site))
+    monkeypatch.setattr(builder.subprocess, "run", lambda *args, **kwargs: pytest.fail("attempted to run pip"))
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.federation]\nname = "inventory"\n'
+        '[tool.federation.exposes]\n"./api" = "example_share"\n'
+        '[tool.federation.shared.example_share]\nimport = "bundled"\n'
+        f'distribution = "example_share"\nversion = "{requested}"\n'
+    )
+    entry = build_project(tmp_path) / "mf-manifest.json"
+    assert json.loads(entry.read_text())["shared"][0]["version"] == wire_version
+    host = create_instance({"name": "host", "remotes": [Remote("inventory", str(entry))]})
+    assert host.load_remote("inventory/api").VALUE == 7
+
+
+@pytest.mark.parametrize("candidate", ["1.0.post1", "1!1.0", "1.0.0.1", "1.0+linux"])
+def test_bundled_version_lookup_keeps_distinct_pep440_versions(candidate, monkeypatch):
+    class Distribution:
+        metadata = {"Name": "example-share"}
+        version = candidate
+
+    monkeypatch.setattr(importlib.metadata, "distributions", lambda **kwargs: [Distribution()])
+    assert builder._find_distribution("example_share", "1.0.0") is None
+
+
+def test_two_shares_can_bundle_the_same_distribution(tmp_path, monkeypatch):
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.federation]\nname = "inventory"\n'
+        '[tool.federation.shared]\n'
+        'first = { import = "bundled", distribution = "example-share", version = "1.0" }\n'
+        'second = { import = "bundled", distribution = "example_share", version = "1.0.0" }\n'
+    )
+    vendored = tmp_path / ".vendor"
+    vendored.mkdir()
+    for name in ("first.py", "second.py"):
+        (vendored / name).touch()
+    calls = []
+
+    def vendor(spec, cache):
+        calls.append(spec.distribution_name)
+        return [(vendored / name, name) for name in ("first.py", "second.py")]
+
+    monkeypatch.setattr(builder, "vendor", vendor)
+    entry = build_project(tmp_path) / "mf-manifest.json"
+    assert calls == ["example-share"]
+    assert {share["name"] for share in json.loads(entry.read_text())["shared"]} == {"first", "second"}
+
+
+@pytest.mark.parametrize(
+    ("with_module", "exclude", "selected", "includes_child"),
+    [
+        (False, ["api/__init__.py"], None, True),
+        (True, ["api/__init__.py"], "api.py", False),
+        (True, [], "api/__init__.py", True),
+        (True, None, "api.py", False),
+        (True, ["api.py", "api/__init__.py"], None, True),
+    ],
+)
+def test_build_matches_cpython_package_precedence_after_exclusions(tmp_path, with_module, exclude, selected, includes_child):
+    (tmp_path / "pyproject.toml").write_text(
+        f'[tool.federation]\nname = "inventory"\nexclude = {json.dumps(exclude or [])}\n'
+        '[tool.federation.exposes]\n"./api" = "api"\n'
+    )
+    (tmp_path / "api").mkdir()
+    if exclude is not None:
+        (tmp_path / "api" / "__init__.py").write_text("VALUE = 'package'")
+    (tmp_path / "api" / "child.py").write_text("VALUE = 'child'")
+    if with_module:
+        (tmp_path / "api.py").write_text("VALUE = 'module'")
+    dist = build_project(tmp_path)
+    manifest = json.loads((dist / "mf-manifest.json").read_text())["python"]
+    modules = {module["name"]: module for module in manifest["modules"]}
+    assert modules["api"]["file"] == selected
+    assert modules["api"]["package"] == (selected != "api.py")
+    assert ("api.child" in modules) is includes_child
+    with ZipFile(dist / manifest["archive"]["file"]) as archive:
+        assert set(archive.namelist()) == {
+            path for path in ("__federation__.py", selected, "api/child.py" if includes_child else None) if path
+        }
+
+
 def test_cli_build(tmp_path, capsys):
     assert main(["build", "--project", str(write_project(tmp_path)), "--remote", "other=http://x/mf-manifest.json"]) == 0
     manifest = json.loads((tmp_path / "dist" / "mf-manifest.json").read_text())
@@ -93,7 +254,7 @@ def test_a_host_loads_the_built_container_over_http(tmp_path):
             {
                 "name": "host",
                 "remotes": [Remote(name="inventory", entry=f"{base}mf-manifest.json")],
-                "plugins": [{"name": "record-fetch", "fetch": lambda url, init, info: fetched.append(url)}],
+                "plugins": [{"name": "record-fetch", "fetch": lambda args: fetched.append(args["url"])}],
             }
         )
         report = host.load_remote("inventory/api").report()
@@ -188,6 +349,62 @@ def test_successful_rebuild_replaces_old_sources(tmp_path):
         assert "settings.py" not in archive.namelist()
 
 
+@pytest.mark.parametrize("replaced_by_operator", [False, True])
+def test_committed_rebuild_retries_retirement_without_deleting_operator_files(tmp_path, monkeypatch, replaced_by_operator):
+    dist = build_project(write_project(tmp_path))
+    old, = dist.glob("*.zip")
+    entry = dist / "mf-manifest.json"
+    operator = builder._write_archive(dist, "inventory", {"operator.txt": b"keep"})
+    unlink = Path.unlink
+
+    def busy(path, *args, **kwargs):
+        if path == old:
+            raise PermissionError("archive is still open")
+        return unlink(path, *args, **kwargs)
+
+    (tmp_path / "settings.py").write_text("WAREHOUSE = 'south'")
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", busy)
+        assert build_project(tmp_path) == dist
+    new = dist / json.loads(entry.read_text())["python"]["archive"]["file"]
+    assert old.is_file() and new != old
+    host = create_instance({"name": "host", "remotes": [Remote("inventory", str(entry))]})
+    assert host.load_remote("inventory/api").report()["level"] == "widget:south"
+
+    if replaced_by_operator:
+        old.write_bytes(b"x" * old.stat().st_size)
+    assert build_project(tmp_path) == dist
+    remaining = {entry, new, dist / operator.file}
+    if replaced_by_operator:
+        remaining.add(old)
+    assert set(dist.iterdir()) == remaining
+    with ZipFile(dist / operator.file) as archive:
+        assert archive.read("operator.txt") == b"keep"
+    assert (dist.parent / f".{dist.name}.lock").stat().st_size == 0
+
+
+def test_committed_rebuild_reports_staging_cleanup_failure_without_failing(tmp_path, monkeypatch, caplog):
+    dist = build_project(write_project(tmp_path))
+    old, = dist.glob("*.zip")
+    cleanup = builder.tempfile.TemporaryDirectory.cleanup
+    failed = []
+
+    def busy(directory):
+        failed.append(directory)
+        raise PermissionError("staging cleanup failed")
+
+    (tmp_path / "settings.py").write_text("WAREHOUSE = 'south'")
+    with monkeypatch.context() as patch:
+        patch.setattr(builder.tempfile.TemporaryDirectory, "cleanup", busy)
+        assert build_project(tmp_path) == dist
+    staging, = failed
+    assert Path(staging.name).is_dir()
+    cleanup(staging)
+    assert staging.name in caplog.text and "staging cleanup failed" in caplog.text
+    current, = dist.glob("*.zip")
+    assert current != old
+
+
 def test_manifest_points_to_readable_archive_at_every_publish_step(tmp_path, monkeypatch):
     dist = build_project(write_project(tmp_path))
     entry = dist / "mf-manifest.json"
@@ -230,13 +447,51 @@ def test_failed_manifest_switch_leaves_previous_release_readable(tmp_path, monke
     assert set(dist.iterdir()) == {entry, old}
 
 
+@pytest.mark.parametrize("initial_build", [False, True])
+def test_rebuild_retries_cleanup_of_an_unpublished_archive(tmp_path, monkeypatch, initial_build):
+    dist = write_project(tmp_path) / "dist"
+    if initial_build:
+        dist.mkdir()
+    else:
+        build_project(tmp_path)
+    entry = dist / "mf-manifest.json"
+    before = set(dist.iterdir())
+    replace = Path.replace
+    unlink = Path.unlink
+
+    def interrupt(path, target):
+        if target == entry:
+            raise OSError("interrupted before manifest switch")
+        return replace(path, target)
+
+    def busy(path, *args, **kwargs):
+        if path.parent == dist and path not in before:
+            raise PermissionError("archive is still open")
+        return unlink(path, *args, **kwargs)
+
+    (tmp_path / "settings.py").write_text("WAREHOUSE = 'south'")
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", interrupt)
+        patch.setattr(Path, "unlink", busy)
+        with pytest.raises(OSError, match="interrupted before manifest switch"):
+            build_project(tmp_path)
+    orphan, = set(dist.iterdir()) - before
+
+    (tmp_path / "settings.py").write_text("WAREHOUSE = 'west'")
+    assert build_project(tmp_path) == dist
+    current, = dist.glob("*.zip")
+    assert not orphan.exists() and current not in before
+    assert set(dist.iterdir()) == {entry, current}
+
+
 def test_http_load_overlapping_rebuild_uses_one_complete_release(tmp_path):
     dist = build_project(write_project(tmp_path))
     old, = dist.glob("*.zip")
     server, base = serve_in_thread(dist)
     requests = []
 
-    def fetch(url, init, info):
+    def fetch(args):
+        url = args["url"]
         requests.append(url)
         if url == base + old.name:
             (tmp_path / "settings.py").write_text("WAREHOUSE = 'south'")

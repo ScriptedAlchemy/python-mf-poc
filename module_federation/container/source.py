@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import json
+import tokenize
 import urllib.error
 import urllib.parse
 import urllib.request
 from hashlib import sha256
 from http.client import HTTPException
 from io import BytesIO
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from zipfile import BadZipFile, ZipFile
 
+from .._locations import file_path, is_url, resolve_entry
 from ..runtime.errors import FederationError, RUNTIME_003, RUNTIME_008, RUNTIME_013, RUNTIME_016, coded_error
 from ..runtime.payloads import FetchOptions
 from .manifest import Manifest
@@ -22,26 +23,6 @@ if TYPE_CHECKING:
     from ..runtime.types import RemoteInfo
 
 TIMEOUT_SECONDS = 10.0
-
-
-def is_url(location: str) -> bool:
-    return urllib.parse.urlparse(location).scheme in ("http", "https")
-
-
-def _file_path(location: str) -> Path:
-    if location.startswith("file://"):
-        parts = urllib.parse.urlsplit(location)
-        path = f"//{parts.netloc}{parts.path}" if parts.netloc and parts.netloc != "localhost" else parts.path
-        return Path(urllib.request.url2pathname(path))
-    return Path(location)
-
-
-def resolve_entry(location: str, entry: str) -> str:
-    if is_url(entry) or entry.startswith("file://"):
-        return entry
-    if is_url(location):
-        return urllib.parse.urljoin(location, entry)
-    return str((_file_path(location).resolve().parent / entry).resolve())
 
 
 def _fetch(
@@ -64,7 +45,7 @@ def _fetch(
             raise TypeError(f"A fetch hook must return bytes for {resource_type} at {location}")
     try:
         if not http:
-            return _file_path(location).read_bytes()
+            return file_path(location).read_bytes()
         request = urllib.request.Request(location, headers=init["headers"], method=init["method"])
         with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
             return response.read()
@@ -89,8 +70,10 @@ class ArchivedSources:
     def read(self, member: str) -> tuple[str, str]:
         origin = f"{self.location}/{member}"
         try:
-            return self.archive.read(member).decode("utf-8"), origin
-        except (BadZipFile, NotImplementedError, RuntimeError, UnicodeError) as exc:
+            data = self.archive.read(member)
+            encoding, _ = tokenize.detect_encoding(BytesIO(data).readline)
+            return data.decode(encoding), origin
+        except (BadZipFile, NotImplementedError, RuntimeError, SyntaxError, UnicodeError) as exc:
             coded_error(RUNTIME_008, {"resourceUrl": origin}, f"{type(exc).__name__}: {exc}")
 
 

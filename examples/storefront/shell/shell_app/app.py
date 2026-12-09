@@ -1,20 +1,26 @@
-"""The storefront shell: a FastAPI host whose routers come from remotes at runtime."""
+"""A FastAPI shell that promotes verified remote routers while serving orders."""
 
 from __future__ import annotations
 
+import asyncio
+import itertools
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import APIRouter, FastAPI, HTTPException
 from pydantic import BaseModel, ConfigDict
+from starlette.concurrency import run_in_threadpool
+from starlette.types import Receive, Scope, Send
 
 import module_federation
 from module_federation import FederationRuntimePlugin, Remote
 from module_federation.config import load_config
 
+from .orders import OrderStore
 from .plugin import StorefrontPlugin
 
 SHELL_DIR = Path(__file__).resolve().parents[1]
-MOUNTS = {"/catalog": "catalog/routes", "/checkout": "checkout/routes", "/recommendations": "recommendations/routes"}
 
 
 class SwapRequest(BaseModel):
@@ -22,49 +28,106 @@ class SwapRequest(BaseModel):
     release: str
 
 
-def mount_remotes(app: FastAPI) -> None:
-    """(Re)mounts every remote router; a swapped remote's new code takes effect here."""
-    federation = app.state.federation
-    app.router.routes[:] = [r for r in app.router.routes if r not in app.state.mounted]
-    before = list(app.router.routes)
-    for prefix, request in MOUNTS.items():
-        app.include_router(federation.load_remote(request).router, prefix=prefix)
-    app.state.mounted = [r for r in app.router.routes if r not in before]
-    app.openapi_schema = None
+@dataclass
+class Release:
+    remote: Remote
+    app: FastAPI
+    degraded: str | None
+    requests: int = 0
+
+
+class Service:
+    """Requests pin a release until the ASGI response, including streaming, finishes."""
+
+    def __init__(self, active: Release, remove: Callable[[Remote], None]) -> None:
+        self.active = active
+        self.remove = remove
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        release = self.active
+        release.requests += 1
+        try:
+            await release.app(scope, receive, send)
+        finally:
+            release.requests -= 1
+            if release is not self.active and release.requests == 0:
+                await run_in_threadpool(self.remove, release.remote)
+
+    async def promote(self, candidate: Release) -> None:
+        previous, self.active = self.active, candidate
+        if not previous.requests:
+            await run_in_threadpool(self.remove, previous.remote)
 
 
 def create_app(
     remotes: dict[str, str] | None = None,
     releases: dict[str, Remote] | None = None,
     *,
+    database: Path,
     plugins: list[FederationRuntimePlugin] | None = None,
 ) -> FastAPI:
     plugin = StorefrontPlugin()
     allowed_releases = dict(releases or {})
     options = load_config(SHELL_DIR).user_options(remotes=remotes, plugins=[plugin, *(plugins or [])])
     federation = module_federation.create_instance(options)
+    orders = OrderStore(database)
+
+    def load(remote: Remote, service: str) -> Release:
+        routes = federation.load_remote(f"{remote.name}/routes")
+        if not isinstance(getattr(routes, "router", None), APIRouter):
+            raise ValueError(f"{service}/routes must export a FastAPI router")
+        api = FastAPI(title=service)
+        api.state.orders = orders
+        api.include_router(routes.router)
+        api.openapi()  # Reject invalid route schemas before serving any traffic.
+        return Release(remote, api, getattr(routes, "unavailable_reason", None))
 
     app = FastAPI(title="storefront shell")
     app.state.federation = federation
     app.state.plugin = plugin
-    app.state.mounted = []
+    services = {}
+    for remote in options.remotes:
+        service = Service(load(remote, remote.name), federation.remove_remote)
+        services[remote.name] = service
+        app.mount(f"/{remote.name}", service)
 
     @app.get("/")
-    def index() -> dict:
+    async def index() -> dict:
         return {
             "shell": "storefront",
-            "remotes": {r.name: r.entry for r in federation.options.remotes},
-            "degraded": plugin.degraded,
+            "remotes": {name: service.active.remote.entry for name, service in services.items()},
+            "degraded": {f"{name}/routes": s.active.degraded for name, s in services.items() if s.active.degraded},
         }
 
-    @app.post("/admin/remotes")
-    def swap_remote(swap: SwapRequest) -> dict:
-        remote = allowed_releases.get(swap.release)
-        if remote is None:
-            raise HTTPException(status_code=404, detail="Unknown remote release")
-        federation.register_remotes([remote], force=True)
-        mount_remotes(app)
-        return {"swapped": remote.name, "release": swap.release}
+    deployment = asyncio.Lock()
+    attempts = itertools.count(1)
 
-    mount_remotes(app)
+    @app.post("/admin/remotes")
+    async def swap_remote(swap: SwapRequest) -> dict:
+        target = allowed_releases.get(swap.release)
+        if target is None or target.name not in services:
+            raise HTTPException(status_code=404, detail="Unknown remote release")
+        async with deployment:
+            # Give the candidate its own registration while the live router still owns its imports.
+            remote = replace(target, name=f"{target.name}@{next(attempts)}", alias=None)
+
+            def prepare() -> Release:
+                try:
+                    federation.register_remotes([remote])
+                    candidate = load(remote, target.name)
+                    if candidate.degraded:
+                        raise ValueError(candidate.degraded)
+                    return candidate
+                except Exception:
+                    federation.remove_remote(remote)
+                    raise
+
+            try:
+                candidate = await run_in_threadpool(prepare)
+            except Exception as exc:
+                reason = str(exc).partition("\n")[0] or type(exc).__name__
+                raise HTTPException(status_code=409, detail=f"Release rejected: {reason}") from exc
+            await services[target.name].promote(candidate)
+            return {"swapped": target.name, "release": swap.release}
+
     return app

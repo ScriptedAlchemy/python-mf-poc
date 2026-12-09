@@ -1,0 +1,10 @@
+[tool.federation]
+name = "warehouse"
+version = "1.0.0"
+
+[tool.federation.exposes]
+"./planning" = "planning"
+
+[tool.federation.shared]
+umsgpack = { import = "bundled", distribution = "u-msgpack-python", version = "2.8.0", requiredVersion = "2.8.0" }
+more_itertools = { import = "bundled", distribution = "more-itertools", version = "10.8.0", requiredVersion = "10.8.0" }

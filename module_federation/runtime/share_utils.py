@@ -26,7 +26,6 @@ from .types import (
     ShareStrategy,
     UserOptions,
     as_shared_config,
-    js_falsy,
 )
 
 _ARRAY_INDEX = re.compile(r"^(0|[1-9][0-9]*)$")

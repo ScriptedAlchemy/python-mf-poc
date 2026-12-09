@@ -159,6 +159,10 @@ class ModuleFederation:
     def register_remotes(self, remotes: list[Remote], force: bool = False) -> None:
         self.remote_handler.register_remotes(remotes, force=force)
 
+    def remove_remote(self, remote: Remote) -> None:
+        """Unregister a remote by name and release entries no other module still uses."""
+        self.remote_handler.remove_remote(remote)
+
     def register_shared(self, shared: dict[str, ShareArgs | list[ShareArgs]]) -> None:
         additions = format_share_configs(as_user_options({"name": self.name, "shared": shared}))
         self.shared_handler.register_shared(self.name, additions)

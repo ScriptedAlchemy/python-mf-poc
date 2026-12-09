@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from weakref import WeakSet
 
 from .errors import warn
-from .types import Loading, ShareScopeMap
+from .types import Loading, RemoteEntryExports, RemoteInfo, ShareScope, ShareScopeMap
 
 if TYPE_CHECKING:
     from .core import ModuleFederation
@@ -36,8 +37,64 @@ class Federation:
 
 FEDERATION = Federation()
 
-# __GLOBAL_LOADING_REMOTE_ENTRY__: one entry load per (remote name, entry), shared by every instance.
+
+class ScopedEntry:
+    """Verified container code with one runtime instance per share-scope binding."""
+
+    def __init__(
+        self,
+        create: Callable[[], RemoteEntryExports],
+        scopes: Callable[[ShareScopeMap, RemoteInfo], tuple[tuple[str, ShareScope], ...]],
+    ) -> None:
+        self._create = create
+        self._scopes = scopes
+        # Keep the scopes alive for as long as their identities are keys.
+        self._entries: dict[tuple[tuple[str, int], ...], tuple[tuple[tuple[str, ShareScope], ...], Loading]] = {}
+
+    def get(self, origin: ModuleFederation, remote_info: RemoteInfo) -> RemoteEntryExports:
+        scopes = self._scopes(origin.share_scope_map, remote_info)
+        key = tuple((name, id(scope)) for name, scope in scopes)
+        with federation_lock:
+            binding = self._entries.get(key)
+            if binding is None:
+                binding = self._entries[key] = (scopes, Loading(self._create))
+        try:
+            return binding[1].result()
+        except BaseException:
+            with federation_lock:
+                if binding[1].settled and self._entries.get(key) is binding:
+                    del self._entries[key]
+            raise
+
+    def forget(self, entry: RemoteEntryExports) -> None:
+        """Drop a disposed binding while the caller holds the federation lock."""
+        for key, (_, loading) in list(self._entries.items()):
+            if loading.fulfilled_value is entry:
+                del self._entries[key]
+
+
+# Retry addresses stay tied to the acquisition that reached them, even before it settles.
+class EntryLoading(Loading):
+    __slots__ = ("key", "fallbacks")
+
+    def __init__(self, key: str, load: Callable[[], Any]) -> None:
+        super().__init__(load)
+        self.key = key
+        self.fallbacks: dict[str, Loading] = {}
+
+
+# One source or raw entry load per (remote name, entry), shared by every instance.
 GLOBAL_LOADING: dict[str, Loading] = {}
+
+
+def forget_entry_loading(key: str, loading: Loading) -> None:
+    """Remove the exact acquisition and any retry addresses it joined under the lock."""
+    if GLOBAL_LOADING.get(key) is loading:
+        del GLOBAL_LOADING[key]
+    if isinstance(loading, EntryLoading):
+        for address, fallback in loading.fallbacks.items():
+            if GLOBAL_LOADING.get(address) is fallback:
+                del GLOBAL_LOADING[address]
 
 
 def reset_federation_global_info() -> None:

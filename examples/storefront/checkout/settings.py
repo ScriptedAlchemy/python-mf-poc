@@ -1,2 +1,1 @@
-VERSION = "1.0.0"
 TAX_PERCENT = 8

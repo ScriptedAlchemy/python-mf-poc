@@ -11,7 +11,7 @@ class ItemRequest(BaseModel):
 
 
 class OrderRequest(BaseModel):
-    items: list[ItemRequest]
+    items: list[ItemRequest] = Field(min_length=1)
 
 
 class OrderLine(BaseModel):

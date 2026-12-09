@@ -33,7 +33,7 @@ def storefront(tmp_path):
     from shell_app import create_app
 
     try:
-        app = create_app(demo.shell_remotes(stack), demo.shell_releases(stack))
+        app = create_app(demo.shell_remotes(stack), demo.shell_releases(stack), database=tmp_path / "orders.sqlite3")
         with demo.running_shell(app) as url, httpx.Client(base_url=url, timeout=10) as client:
             yield app, client, stack
     finally:
@@ -45,7 +45,7 @@ def test_shell_serves_routes_from_both_remotes(storefront):
     product = client.get("/catalog/products/mug")
     assert product.status_code == 200
     assert product.json() == {"sku": "mug", "name": "Federated Mug", "price_cents": 1200, "tags": ["kitchen"]}
-    order = client.post("/checkout/orders", json=ORDER).json()
+    order = client.post("/checkout/quotes", json=ORDER).json()
     assert order["subtotal_cents"] == 3 * 1200 + 1200 * 1_234_500
     assert order["priced_by_catalog"] == ["1.0.0"]
 
@@ -57,7 +57,7 @@ def test_one_pydantic_and_models_cross_remote_boundaries(storefront):
     assert client.get("/checkout/about").json()["pydantic_base_model_id"] == id(pydantic.BaseModel)
 
     # checkout validated catalog's Product instances in its own OrderLine model
-    assert client.post("/checkout/orders", json=ORDER).json()["products_are_base_models"] is True
+    assert client.post("/checkout/quotes", json=ORDER).json()["products_are_base_models"] is True
 
     catalog_models = federation.load_remote("catalog/models")
     product = federation.load_remote("catalog/pricing").product("rack")
@@ -108,7 +108,7 @@ def test_catalog_and_checkout_roll_out_independently(storefront):
     about = client.get("/catalog/about").json()
     assert about["version"] == "2.0.0" and about["sale_percent"] == 20
     assert "| Federated Mug |     960 |" in client.get("/catalog/price-list").text
-    order = client.post("/checkout/orders", json=ORDER).json()
+    order = client.post("/checkout/quotes", json=ORDER).json()
     assert order["subtotal_cents"] == 3 * 1200 + 1200 * 1_234_500
     assert order["priced_by_catalog"] == ["1.0.0"]
     assert old_catalog_names()
@@ -116,9 +116,10 @@ def test_catalog_and_checkout_roll_out_independently(storefront):
     swapped = client.post("/admin/remotes", json={"release": "checkout-v2"})
     assert swapped.status_code == 200
     assert swapped.json() == {"swapped": "checkout", "release": "checkout-v2"}
-    order = client.post("/checkout/orders", json=ORDER).json()
+    order = client.post("/checkout/quotes", json=ORDER).json()
     assert order["subtotal_cents"] == 3 * 960 + 1200 * 987_600
     assert order["priced_by_catalog"] == ["2.0.0"]
+    assert client.get("/checkout/about").json()["catalog_models_module"] == about["models_module"]
     assert not old_catalog_names()
 
 
@@ -168,3 +169,84 @@ def test_shell_plugin_records_the_manifest_and_archive_for_each_remote(storefron
         assert (manifest, manifest_type) == (manifest_url, "manifest")
         assert archive.startswith(base + remote + ".") and archive.endswith(".zip")
         assert archive_type == "archive"
+
+
+def test_failed_rollout_keeps_live_release_and_recovery_clears_health(storefront, tmp_path):
+    from module_federation.build import build_project
+
+    _, client, _ = storefront
+    before = client.get("/").json()
+    provider = tmp_path / "incomplete"
+    provider.mkdir()
+    (provider / "pyproject.toml").write_text('[tool.federation]\nname="catalog"\n')
+    build_project(provider, tmp_path / "catalog_v2")
+    failed = client.post("/admin/remotes", json={"release": "catalog-v2"})
+    assert failed.status_code == 409 and "RUNTIME-014" in failed.json()["detail"]
+    assert client.get("/").json() == before
+    assert client.get("/catalog/products/mug").status_code == 200
+    assert client.post("/checkout/quotes", json=ORDER).json()["priced_by_catalog"] == ["1.0.0"]
+
+    assert client.post("/admin/remotes", json={"release": "recommendations-v1"}).status_code == 200
+    assert client.get("/").json()["degraded"] == {}
+    assert client.get("/recommendations/for/mug").json() == {"sku": "mug", "related": ["tee"]}
+
+
+def test_checkout_in_flight_during_promotion_keeps_its_price(storefront, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from shell_app.orders import OrderStore
+
+    app, client, _ = storefront
+    old_checkout = app.state.federation.load_remote("checkout/models").__package__
+    entered, finish = Event(), Event()
+    place = OrderStore.place
+
+    def hold(self, key, cart, price):
+        if key == "started-before-sale":
+            entered.set()
+            assert finish.wait(10)
+        return place(self, key, cart, price)
+
+    monkeypatch.setattr(OrderStore, "place", hold)
+    def purchase(key):
+        response = client.post("/checkout/orders", json=ORDER, headers={"Idempotency-Key": key})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    with ThreadPoolExecutor(1) as worker:
+        pending = worker.submit(purchase, "started-before-sale")
+        try:
+            assert entered.wait(10)
+            for release in ("catalog-v2", "checkout-v2"):
+                assert client.post("/admin/remotes", json={"release": release}).status_code == 200
+            assert old_checkout in sys.modules
+            new = purchase("new")
+            assert new["priced_by_catalog"] == ["2.0.0"]
+        finally:
+            finish.set()
+        original = pending.result(timeout=10)
+    assert original["priced_by_catalog"] == ["1.0.0"]
+    assert new["subtotal_cents"] < original["subtotal_cents"]
+    assert purchase("started-before-sale") == original
+    assert old_checkout not in sys.modules
+    conflict = client.post("/checkout/orders", json={"items": [{"sku": "tee", "qty": 1}]},
+                           headers={"Idempotency-Key": "started-before-sale"})
+    assert conflict.status_code == 409
+
+
+def test_concurrent_order_retries_survive_reopening_database(storefront, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from shell_app.orders import OrderStore
+
+    _, client, _ = storefront
+
+    def submit(_):
+        res = client.post("/checkout/orders", json=ORDER, headers={"Idempotency-Key": "one-purchase"})
+        assert res.status_code == 200
+        return res.json()
+
+    with ThreadPoolExecutor(4) as pool:
+        receipts = list(pool.map(submit, range(4)))
+    assert all(receipt == receipts[0] for receipt in receipts)
+    store = OrderStore(tmp_path / "orders.sqlite3")
+    assert store.place("one-purchase", ORDER, lambda: pytest.fail("replay repriced an order")) == receipts[0]

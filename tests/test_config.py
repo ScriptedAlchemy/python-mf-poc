@@ -82,3 +82,21 @@ def test_unknown_config_keys_report_the_nearest_key(tmp_path, fields, key, sugge
 def test_config_checks_plugin_reference_shape(tmp_path, reference):
     with pytest.raises(ValueError, match=r"runtimePlugins\[0\]"):
         parse_table({"name": "demo", "runtimePlugins": [reference]}, root=tmp_path)
+
+
+@pytest.mark.parametrize(("setting", "field"), [
+    ("shared.package = 5", "shared.package"),
+    ("remotes = true", "remotes"),
+    ("shared.package.import = 0", "shared.package.import"),
+    ('shared.package.singleton = "false"', "shared.package.singleton"),
+    ('shared.package.version = 2', "shared.package.version"),
+    ('remotes.catalog = {entry="somewhere",shareScope=[1]}', "shareScope"),
+    ('exclude = "tests"', "exclude"),
+])
+def test_cli_rejects_malformed_tables_without_publishing(tmp_path, capsys, setting, field):
+    from module_federation.cli import main
+
+    (tmp_path / "pyproject.toml").write_text(f'[tool.federation]\nname="test"\n{setting}\n')
+    assert main(["build", "--project", str(tmp_path)]) == 1
+    assert field in capsys.readouterr().err
+    assert not (tmp_path / "dist").exists()

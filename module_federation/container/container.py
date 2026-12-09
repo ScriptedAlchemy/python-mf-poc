@@ -9,13 +9,16 @@ package from container code is a port of ``consumes.ts``.
 from __future__ import annotations
 
 import importlib
+from collections.abc import Iterable
 from types import ModuleType
 from typing import Any
 
+from .._locations import resolve_entry
 from ..config import installed_version, semver_from_pep440
 from ..runtime.core import ModuleFederation
 from ..runtime.errors import RUNTIME_012, coded_error
-from ..runtime.global_state import federation_lock, set_global_federation_instance
+from ..runtime.global_state import ScopedEntry, federation_lock, set_global_federation_instance
+from ..runtime.module import create_remote_entry_init_options
 from ..runtime.share_utils import array_options
 from ..runtime.types import (
     DEFAULT_SCOPE,
@@ -29,18 +32,74 @@ from ..runtime.types import (
     ShareArgs,
     ShareOverride,
     ShareScope,
+    ShareScopeMap,
     SharedGetter,
     UserOptions,
 )
 from .manifest import Manifest, ManifestShared, initialize_container_options
 from .scope import ContainerScope, is_initializing
-from .source import ArchivedSources, load_sources, resolve_entry
+from .source import ArchivedSources, load_sources
 
 MANIFEST_PLUGIN_NAME = "python-manifest-loader"
 
 
+def _share_scope_bindings(
+    manifest: Manifest,
+    host_keys: str | list[str] | None,
+    providers: Iterable[ManifestShared],
+) -> tuple[list[str], list[str], dict[str, str | None]]:
+    own = manifest.share_scope
+    if isinstance(own, list):
+        keys = own
+        bindings = {key: key if host_keys else None for key in keys}
+    else:
+        keys = [own or DEFAULT_SCOPE]
+        bindings = {key: key for key in host_keys} if isinstance(host_keys, list) else {keys[0]: None}
+
+    additional: list[str] = []
+    if host_keys is not None:
+        declared = dict.fromkeys(key for share in providers for key in array_options(share.share_scope))
+        for key in declared:
+            if key in keys or (isinstance(host_keys, list) and key not in host_keys):
+                continue
+            if not isinstance(host_keys, list) or isinstance(own, list):
+                bindings[key] = key
+            additional.append(key)
+    return keys, additional, bindings
+
+
+def _bound_scopes(
+    bindings: dict[str, str | None],
+    share_scope: ShareScope,
+    host_map: ShareScopeMap,
+) -> tuple[tuple[str, ShareScope], ...]:
+    with federation_lock:
+        return tuple((key, share_scope if source is None else host_map.setdefault(source, {})) for key, source in bindings.items())
+
+
+def _provided_versions(manifest: Manifest) -> list[tuple[ManifestShared, str]]:
+    provided = []
+    for share in manifest.shared:
+        if share.import_ == "installed":
+            version = installed_version(share.name, share.distribution)
+        elif share.import_ == "bundled":
+            version = semver_from_pep440(share.version)
+        else:
+            continue
+        if version is not None:
+            provided.append((share, version))
+    return provided
+
+
 class Container:
-    def __init__(self, manifest: Manifest, source: ArchivedSources, location: str) -> None:
+    def __init__(
+        self,
+        manifest: Manifest,
+        source: ArchivedSources,
+        location: str,
+        *,
+        _provided: list[tuple[ManifestShared, str]] | None = None,
+    ) -> None:
         self.manifest = manifest
         self.name = manifest.name
         self._consumes = {s.name: s for s in manifest.shared}
@@ -48,14 +107,13 @@ class Container:
         self._init_tokens: dict[str, InitToken] = {}
         self._providers: dict[str, SharedGetter] = {}
         provided: dict[str, ShareArgs] = {}
-        for share in manifest.shared:
-            provider = self._provider(share)
-            if provider is not None:
-                version, getter = provider
-                self._providers[share.name] = getter
-                provided[share.name] = ShareArgs(
-                    version=version, get=getter, share_config=share.share_config(), scope=share.share_scope
-                )
+        versions = _provided if _provided is not None else _provided_versions(manifest)
+        for share, version in versions:
+            getter = self._provider(share)
+            self._providers[share.name] = getter
+            provided[share.name] = ShareArgs(
+                version=version, get=getter, share_config=share.share_config(), scope=share.share_scope
+            )
         options = UserOptions(
             name=manifest.name,
             id=f"{manifest.name}@{manifest.version}",
@@ -84,17 +142,11 @@ class Container:
     def exposes(self) -> list[str]:
         return list(self.manifest.exposes)
 
-    def _provider(self, share: ManifestShared) -> tuple[str, SharedGetter] | None:
+    def _provider(self, share: ManifestShared) -> SharedGetter:
+        name = share.name
         if share.import_ == "installed":
-            version = installed_version(share.name, share.distribution)
-            if version is None:
-                return None
-            name = share.name
-            return version, lambda: (lambda: importlib.import_module(name))
-        if share.import_ == "bundled":
-            name = share.name
-            return semver_from_pep440(share.version), lambda: (lambda: self.scope.require(name))
-        return None
+            return lambda: (lambda: importlib.import_module(name))
+        return lambda: (lambda: self.scope.require(name))
 
     def init(
         self,
@@ -107,39 +159,13 @@ class Container:
         host_keys = remote_entry_init_options.share_scope_keys if remote_entry_init_options else None
         host_map = remote_entry_init_options.share_scope_map if remote_entry_init_options else None
 
-        def host_scope(key: str) -> ShareScope:
-            with federation_lock:
-                if host_map.get(key) is None:
-                    host_map[key] = {}
-                return host_map[key]
-
-        own_key = self.manifest.share_scope
-        if not isinstance(own_key, list):
-            key = own_key or DEFAULT_SCOPE
-            if isinstance(host_keys, list) and host_map is not None:
-                for host_key in host_keys:
-                    instance.init_share_scope_map(host_key, host_scope(host_key), host_map)
-            else:
-                instance.init_share_scope_map(key, share_scope, host_map or {})
-            keys = [key]
-        else:
-            for key in own_key:
-                if not host_keys or host_map is None:
-                    instance.init_share_scope_map(key, share_scope, host_map or {})
-                else:
-                    instance.init_share_scope_map(key, host_scope(key), host_map)
-            keys = list(own_key)
-        additional = []
-        if host_map is not None:
-            declared = dict.fromkeys(
-                key for name in self._providers for key in array_options(self._consumes[name].share_scope)
-            )
-            for key in declared:
-                if key in keys or (isinstance(host_keys, list) and key not in host_keys):
-                    continue
-                if not isinstance(host_keys, list) or isinstance(own_key, list):
-                    instance.init_share_scope_map(key, host_map.setdefault(key, {}), host_map)
-                additional.append(key)
+        if host_map is None:
+            host_map = {}
+            host_keys = None
+        providers = (self._consumes[name] for name in self._providers)
+        keys, additional, bindings = _share_scope_bindings(self.manifest, host_keys, providers)
+        for key, scope in _bound_scopes(bindings, share_scope, host_map):
+            instance.init_share_scope_map(key, scope, host_map)
 
         init_scope = init_scope if init_scope is not None else []
         for key in [*keys, *additional]:
@@ -212,10 +238,23 @@ def manifest_plugin() -> dict[str, Any]:
         if not remote.type:
             remote.type = "manifest"
 
-    def load_entry(args: dict[str, Any]) -> Container | None:
+    def load_entry(args: dict[str, Any]) -> ScopedEntry | None:
         info: RemoteInfo = args["remote_info"]
         if info.type != "manifest" or not isinstance(info.entry, str):
             return None
-        return load_container(info.entry, args["origin"], info, args.get("resource_context"))
+        location = info.entry
+        manifest, source = load_sources(location, args["origin"], info, args.get("resource_context"))
+        provided = _provided_versions(manifest)
+        shares = {share.name: share for share in manifest.shared}
+        providers = [shares[name] for name in dict.fromkeys(share.name for share, _ in provided)]
+
+        def scopes(host_map: ShareScopeMap, info: RemoteInfo) -> tuple[tuple[str, ShareScope], ...]:
+            if not (manifest.shared or manifest.remotes or manifest.runtime_plugins):
+                return ()
+            options, share_scope, _ = create_remote_entry_init_options(info, host_map)
+            _, _, bindings = _share_scope_bindings(manifest, options.share_scope_keys, providers)
+            return _bound_scopes(bindings, share_scope, host_map)
+
+        return ScopedEntry(lambda: Container(manifest, source, location, _provided=provided), scopes)
 
     return {"name": MANIFEST_PLUGIN_NAME, "before_register_remote": before_register_remote, "load_entry": load_entry}

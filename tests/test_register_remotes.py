@@ -3,12 +3,13 @@
 import importlib
 import pickle
 import sys
+from threading import Event
 
 import pytest
 
-from module_federation import LoadShareExtraOptions, ModuleFederation, Remote, ShareArgs, create_instance
+from module_federation import FederationError, LoadShareExtraOptions, ModuleFederation, Remote, ShareArgs, create_instance
 from module_federation.container.manifest import ManifestRemote, ManifestShared
-from support import InstanceContainer, StaticContainer, write_import_fixture
+from support import InstanceContainer, StaticContainer, spawn, write_import_fixture
 
 ENTRY1 = StaticContainer({"./say": lambda: (lambda: "hello app1 entry1")})
 ENTRY2 = StaticContainer({"./say": lambda: (lambda: "hello app1 entry2")})
@@ -37,6 +38,71 @@ def test_force_replaces_a_loaded_remote():
     assert fm.load_remote("@register-remotes/app1/say")() == "hello app1 entry1"
     fm.register_remotes([Remote(name="@register-remotes/app1", entry=ENTRY2, type="module")], force=True)
     assert fm.load_remote("@register-remotes/app1/say")() == "hello app1 entry2"
+
+
+def test_load_paused_after_matching_cannot_cache_a_replaced_remote():
+    matched, resume = Event(), Event()
+    original = Remote("app", ENTRY1, type="module")
+
+    def after_resolve(args):
+        if args["remote"] is original:
+            matched.set()
+            assert resume.wait(5)
+
+    host = ModuleFederation({
+        "name": "host", "remotes": [original],
+        "plugins": [{"name": "pause-old-match", "after_resolve": after_resolve}],
+    })
+    old_load = spawn(lambda: host.load_remote("app/say")())
+    try:
+        assert matched.wait(5)
+        host.register_remotes([Remote("app", ENTRY2, type="module")], force=True)
+    finally:
+        resume.set()
+    assert old_load.result(timeout=5) == "hello app1 entry2"
+    assert host.load_remote("app/say")() == "hello app1 entry2"
+
+
+def test_old_load_finishing_after_force_does_not_restore_the_old_alias():
+    loaded, resume = Event(), Event()
+
+    def on_load(args):
+        if args["remote"].alias == "previous":
+            loaded.set()
+            assert resume.wait(5)
+
+    host = ModuleFederation({
+        "name": "host", "remotes": [Remote("app", ENTRY1, alias="previous", type="module")],
+        "plugins": [{"name": "pause-old-load", "on_load": on_load}],
+    })
+    old_load = spawn(lambda: host.load_remote("previous/say")())
+    try:
+        assert loaded.wait(5)
+        host.register_remotes([Remote("app", ENTRY2, alias="current", type="module")], force=True)
+        assert host.load_remote("current/say")() == "hello app1 entry2"
+    finally:
+        resume.set()
+
+    assert old_load.result(timeout=5) == "hello app1 entry1"
+    assert "previous/say" not in host.remote_handler.id_to_remote_map
+    with pytest.raises(FederationError, match="RUNTIME-004"):
+        host.load_remote("previous/say")
+
+
+def test_force_rejects_a_conflicting_alias_without_removing_the_loaded_remote():
+    original = Remote("app", ENTRY1, alias="previous", type="module")
+    host = instance(original, Remote("other/app", APP2, type="module"))
+    assert host.load_remote("previous/say")() == "hello app1 entry1"
+    loaded = host.module_cache["app"]
+
+    with pytest.raises(FederationError, match="alias other of remote app"):
+        host.register_remotes([Remote("app", ENTRY2, alias="other", type="module")], force=True)
+
+    assert host.options.remotes[0] is original
+    assert host.module_cache["app"] is loaded
+    assert host.load_remote("previous/say")() == "hello app1 entry1"
+    host.register_remotes([Remote("app", ENTRY2, alias="previous", type="module")], force=True)
+    assert host.load_remote("previous/say")() == "hello app1 entry2"
 
 
 def test_force_with_the_same_entry_loads_the_entry_again():

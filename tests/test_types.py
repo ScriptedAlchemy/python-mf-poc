@@ -97,3 +97,60 @@ def test_types_preserves_declarations_without_running_sources(tmp_path):
     (tmp_path / "pyproject.toml").write_text('[tool.federation]\nname = "consumer"\n')
     assert main(["types", "--project", str(tmp_path)]) == 0
     assert list(root.parent.iterdir()) == []
+
+
+@pytest.mark.parametrize("encoding", ["latin-1", "utf-8-sig"])
+def test_local_host_and_types_load_python_source_encodings(tmp_path, monkeypatch, encoding):
+    from module_federation import create_instance
+    from module_federation.config import load_config
+
+    provider = tmp_path / "catalog"
+    provider.mkdir()
+    (provider / "pyproject.toml").write_text('[tool.federation]\nname="catalog"\n[tool.federation.exposes]\n"./api"="api"\n')
+    cookie = "# coding: latin-1\n" if encoding == "latin-1" else ""
+    (provider / "api.py").write_bytes((cookie + 'def café() -> str:\n    return "café"\n').encode(encoding))
+    build_project(provider)
+    consumer = tmp_path / "host"
+    consumer.mkdir()
+    (consumer / "pyproject.toml").write_text(
+        '[tool.federation]\nname="host"\n[tool.federation.remotes]\ncatalog={entry="../catalog/dist/mf-manifest.json",alias="shop"}\n'
+    )
+    monkeypatch.chdir(tmp_path)
+    host = create_instance(load_config(consumer).user_options())
+    assert host.load_remote("shop/api").café() == "café"
+    assert main(["types", "--project", str(consumer)]) == 0
+    assert "def café() -> str:" in (consumer / ".federation/types/shop/_mf_sources/api.pyi").read_text(encoding="utf-8")
+
+
+def test_type_aliases_and_generics_check_consumer_arguments(tmp_path, monkeypatch):
+    pytest.importorskip("mypy")
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    (remote / "pyproject.toml").write_text('[tool.federation]\nname="catalog"\n[tool.federation.exposes]\n"./api"="api"\n')
+    pep695_alias = "type SKU = str" if sys.version_info >= (3, 12) else "SKU = str"
+    (remote / "api.py").write_text(
+        'from typing import TypeAlias as Alias, TypeVar\n'
+        'UserId: Alias = int\n'
+        'T = TypeVar("T")\n'
+        f'{pep695_alias}\n'
+        'def first(items: list[T]) -> T: return items[0]\n'
+        'def lookup(user: UserId, sku: SKU) -> str: return sku\n'
+    )
+    build_project(remote)
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.federation]\nname="shop"\n[tool.federation.remotes]\ncatalog="remote/dist/mf-manifest.json"\n'
+    )
+    assert main(["types", "--project", str(tmp_path)]) == 0
+    monkeypatch.setenv("MYPYPATH", str(tmp_path / ".federation/types"))
+    (tmp_path / "consumer.py").write_text(
+        'from catalog.api import first, lookup\n'
+        'ok: str = lookup(1, first(["mug"]))\n'
+        'bad = lookup(1, first([42]))\n'
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "mypy", "--no-incremental", "--cache-dir", os.devnull, "consumer.py"],
+        cwd=tmp_path, capture_output=True, text=True,
+    )
+    errors = [line for line in result.stdout.splitlines() if ": error:" in line]
+    assert result.returncode == 1 and len(errors) == 1, result.stdout + result.stderr
+    assert "consumer.py:3:" in errors[0] and '"int"' in errors[0] and '"str"' in errors[0]

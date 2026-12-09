@@ -49,3 +49,15 @@ jobs:
         run: python -m pytest -q
       - name: Storefront demo over real HTTP
         run: python examples/storefront/run_demo.py
+
+  ray:
+    name: Ray two-node rollout (py3.12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install '.[ray]'
+      - run: python examples/ray/run_demo.py
