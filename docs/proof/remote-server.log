@@ -1,0 +1,3 @@
+INFO python_mf.remote_server: serving remote from /workspace/examples/remote at http://127.0.0.1:8765/
+python-mf remote listening at http://127.0.0.1:8765/
+manifest: http://127.0.0.1:8765/mf-manifest.json

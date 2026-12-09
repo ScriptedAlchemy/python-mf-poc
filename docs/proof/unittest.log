@@ -1,0 +1,18 @@
+test_host_loads_remote_over_http_with_shared_dedup_and_shadow (tests.test_e2e.E2EFederationTests.test_host_loads_remote_over_http_with_shared_dedup_and_shadow) ... [host] loaded remote manifest from http://127.0.0.1:37313/mf-manifest.json
+[host] container.init(share_scope) ok for remote_app@1.0.0
+[host] container.get('remote.widget') -> factory
+[host] factory() executed exposed module
+[host] widget.render() => 'widget(add= 5, mul=20, math=mathutil-host-1.1.0)'
+[host] mathutil INSTANCE_ID=mathutil-host-1.1.0 id(module)=140511719301472
+[remote via widget] mathutil INSTANCE_ID=mathutil-host-1.1.0 id(module)=140511719301472
+[proof] shared mathutil deduped to ONE instance: True
+[host] theme.label() => 'theme-from-host'
+[remote] theme.label() => 'theme-from-remote'
+[proof] per-container shadowing (theme differs): True
+ok
+test_caret_and_pick (tests.test_e2e.SemverTests.test_caret_and_pick) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.525s
+
+OK

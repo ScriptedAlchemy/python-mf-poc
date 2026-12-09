@@ -1,0 +1,6 @@
+{
+  "remotes": {
+    "remote_app": "http://127.0.0.1:8765/mf-manifest.json"
+  },
+  "_note": "Entry-point discovery (group python_mf.remotes) needs an installed distribution. This PoC uses explicit config; no packaging layer."
+}
