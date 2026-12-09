@@ -302,41 +302,40 @@ class SharedHandler:
                 )
             ]
 
+        def init_remote_module(key: str) -> None:
+            module = host.remote_handler.get_remote_module_and_options(key)[0]
+            resource_context = {
+                "initiator": "loadShare",
+                "id": key,
+                "resource_type": "remoteEntry",
+                "url": module.remote_info.entry,
+            }
+            entry = None
+            try:
+                entry = module.get_entry(None, resource_context)
+            except Exception as exc:  # noqa: BLE001 - errorLoadRemote may recover
+                entry = host.remote_handler.hooks.lifecycle.error_load_remote.emit(
+                    {
+                        "id": key,
+                        "error": exc,
+                        "from_": "runtime",
+                        "lifecycle": "beforeLoadShare",
+                        "remote": module.remote_info,
+                        "origin": host,
+                    }
+                )
+                if js_falsy(entry):
+                    return
+            finally:
+                # prevent a self load loop: a host loading itself has a different init token
+                if not js_falsy(entry) and callable(getattr(entry, "init", None)) and not module.initing_here:
+                    module.remote_entry_exports = entry
+                    module.init(None, init_scope, None, resource_context, skip_circular=True)
+
         for name, shared, active, current in registered:
             self._emit_after_register_share(name, share_scope_name, shared, active, current, trigger)
         for key in remotes:
-            self._init_remote_module(key, init_scope)
-
-    def _init_remote_module(self, key: str, init_scope: InitScope | None) -> None:
-        host = self.host
-        module = host.remote_handler.get_remote_module_and_options(key)[0]
-        resource_context = {
-            "initiator": "loadShare",
-            "id": key,
-            "resource_type": "remoteEntry",
-            "url": module.remote_info.entry,
-        }
-        entry = None
-        try:
-            entry = module.get_entry(None, resource_context)
-        except Exception as exc:  # noqa: BLE001 - errorLoadRemote may recover
-            entry = host.remote_handler.hooks.lifecycle.error_load_remote.emit(
-                {
-                    "id": key,
-                    "error": exc,
-                    "from_": "runtime",
-                    "lifecycle": "beforeLoadShare",
-                    "remote": module.remote_info,
-                    "origin": host,
-                }
-            )
-            if js_falsy(entry):
-                return
-        finally:
-            # prevent a self load loop: a host loading itself has a different init token
-            if not js_falsy(entry) and callable(getattr(entry, "init", None)) and not module.initing_here:
-                module.remote_entry_exports = entry
-                module.init(None, init_scope, None, resource_context, skip_circular=True)
+            init_remote_module(key)
 
     def init_share_scope_map(
         self, scope_name: str, share_scope: ShareScope, host_share_scope_map: ShareScopeMap | None = None
