@@ -16,6 +16,7 @@ from .config import FederationConfig, SharedSpec, installed_version, load_config
 from .container.manifest import Manifest, ManifestRemote, ManifestShared, OwnedModule
 
 SKIP_DIRS = {"dist", "build", "__pycache__", "node_modules", "tests"}
+BUILD_INFO_MODULE = "__federation__"
 SKIP_FILES = {"setup.py", "conftest.py"}
 NATIVE_SUFFIXES = {".so", ".pyd", ".dylib", ".dll"}
 
@@ -155,6 +156,14 @@ def build(config: FederationConfig, out: Path | None = None, remotes: dict[str, 
             raise BuildError(f'expose keys look like "./name", got {path!r}')
         if module not in modules:
             raise BuildError(f"Failed to find expose module. #BUILD-001 ({path} -> {module})")
+
+    shared_info = {s.name: {"version": s.version, "import": s.import_} for s in shared}
+    (dist / f"{BUILD_INFO_MODULE}.py").write_text(
+        f'"""Build information written by federation build."""\n\n'
+        f"NAME = {config.name!r}\nVERSION = {config.version!r}\nSHARED = {shared_info!r}\n",
+        encoding="utf-8",
+    )
+    modules[BUILD_INFO_MODULE] = OwnedModule(BUILD_INFO_MODULE, f"{BUILD_INFO_MODULE}.py", False)
 
     urls = {**config.remotes, **(remotes or {})}
     manifest = Manifest(

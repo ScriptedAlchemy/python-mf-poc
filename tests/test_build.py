@@ -54,7 +54,8 @@ def test_build_writes_the_manifest_and_sources(tmp_path):
     assert manifest["metaData"]["buildInfo"]["buildVersion"] == "1.2.0"
     assert [e["path"] for e in manifest["exposes"]] == ["./api"]
     modules = {m["name"]: m for m in manifest["python"]["modules"]}
-    assert {"api", "settings", "stock", "stock.levels", "iniconfig"} <= set(modules)
+    assert {"api", "settings", "stock", "stock.levels", "iniconfig", "__federation__"} <= set(modules)
+    assert "SHARED = {'iniconfig'" in (dist / "__federation__.py").read_text()
     assert modules["stock"]["package"] is True and modules["stock"]["file"] == "stock/__init__.py"
     assert "tests" not in modules and not (dist / "tests").exists()
     shared = {s["name"]: s for s in manifest["shared"]}

@@ -22,5 +22,5 @@ def serve(directory: str | Path, host: str = "127.0.0.1", port: int = 0) -> tupl
 
 def serve_in_thread(directory: str | Path, host: str = "127.0.0.1", port: int = 0) -> tuple[http.server.ThreadingHTTPServer, str]:
     server, base = serve(directory, host, port)
-    threading.Thread(target=server.serve_forever, name=f"federation-serve-{base}", daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, name=f"federation-serve-{base}", daemon=True).start()
     return server, base
