@@ -126,3 +126,60 @@ def test_retry_falls_back_to_an_alternate_entry(remote_http):
     assert _host(base + "/gone.json", plugin).load_remote("demo/value").value == 42
     assert calls == {"/gone.json": 2, "/mf-manifest.json": 1, "/value.py": 1}
     assert [event["resource_type"] for event in recovered] == ["remote_entry"]
+
+
+def test_observability_correlates_http_load_phases_and_reports_failures(remote_http, caplog):
+    from module_federation.plugins import observability
+
+    start, _, _, _ = remote_http
+    events = []
+    caplog.set_level("INFO", logger="module_federation.plugins.observability")
+    host = _host(start() + "/mf-manifest.json", observability({"on_event": events.append}), alias="shop")
+    assert host.load_remote("shop/value").value == 42
+    assert [event["event_name"] for event in events] == [
+        "before_request", "after_match_remote", "load_entry", "after_load_entry",
+        "before_init_remote", "after_init_remote", "before_get_expose", "after_get_expose",
+        "before_execute_factory", "after_execute_factory", "after_load_remote",
+    ]
+    assert len({event["trace_id"] for event in events}) == 1
+    assert {event["request_id"] for event in events} == {"shop/value"}
+    assert all(event["duration"] >= 0 for event in events)
+    assert events[-1]["status"] == "complete"
+    assert [record.federation_event for record in caplog.records] == events
+
+    events.clear()
+    with pytest.raises(FederationError) as info:
+        host.load_remote("shop/missing")
+    assert info.value.code == "RUNTIME-014"
+    failures = [event for event in events if event["status"] == "error"]
+    assert [event["event_name"] for event in failures][-1] == "after_load_remote"
+    assert {event["error_code"] for event in failures} == {"RUNTIME-014"}
+    assert {event["request_id"] for event in failures} == {"shop/missing"}
+    assert next(event for event in events if event["event_name"] == "after_load_entry")["cached"] is True
+
+
+def test_observability_records_share_resolution_and_remote_recovery(remote_http):
+    from module_federation import Shared
+    from module_federation.plugins import observability
+
+    start, _, _, _ = remote_http
+    events = []
+    host = create_instance({
+        "name": "consumer", "share_strategy": "loaded-first",
+        "shared": {"sample": Shared(version="1.0.0", get=lambda: lambda: 23)},
+        "remotes": [Remote("demo", start() + "/mf-manifest.json")],
+        "plugins": [
+            observability({"on_event": events.append}),
+            {"name": "fallback", "error_load_remote": lambda args: {"fallback": True}},
+        ],
+    })
+    assert host.load_share("sample")() == 23
+    assert host.load_remote("demo/absent") == {"fallback": True}
+    assert any(event["phase"] == "shared_registration" and event["shared"] == "sample" for event in events)
+    loaded = [event for event in events if event["event_name"] in ("before_load_share", "resolve_share", "after_load_share")]
+    assert [event["event_name"] for event in loaded] == ["before_load_share", "resolve_share", "after_load_share"]
+    assert len({event["trace_id"] for event in loaded}) == 1
+    assert all(event["request_id"] == "shared:sample" for event in loaded)
+    assert events[-1]["event_name"] == "after_load_remote"
+    assert events[-1]["recovered"] is True
+    assert events[-1]["error_code"] == "RUNTIME-014"
