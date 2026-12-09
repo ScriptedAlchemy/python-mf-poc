@@ -82,10 +82,10 @@ def test_observer_plugins_do_not_clear_error_load_remote_fallback_results():
     observer = {"name": "observer-plugin", "error_load_remote": lambda args: observed.update(lifecycle=args["lifecycle"])}
     gm = ModuleFederation({"name": "@hooks/error-load-remote-fallback", "remotes": [], "plugins": [fallback, observer]})
     result = gm.remote_handler.hooks.lifecycle.error_load_remote.emit(
-        {"id": "@demo/fallback/component", "error": RuntimeError("load failed"), "from_": "runtime", "lifecycle": "onLoad", "origin": gm}
+        {"id": "@demo/fallback/component", "error": RuntimeError("load failed"), "from_": "runtime", "lifecycle": "on_load", "origin": gm}
     )
     assert result["default"]() == "fallback component"
-    assert observed["lifecycle"] == "onLoad"
+    assert observed["lifecycle"] == "on_load"
 
 
 def test_error_load_remote_recovers_load_remote_and_after_load_remote_still_fires():
@@ -95,7 +95,7 @@ def test_error_load_remote_recovers_load_remote_and_after_load_remote_still_fire
         name = "recover"
 
         def error_load_remote(self, args):
-            return "fallback-module" if args["lifecycle"] == "onLoad" else None
+            return "fallback-module" if args["lifecycle"] == "on_load" else None
 
         def after_load_remote(self, args):
             events.append(args)
@@ -106,3 +106,69 @@ def test_error_load_remote_recovers_load_remote_and_after_load_remote_still_fire
     assert events[-1]["recovered"] is True
     assert events[-1]["id"] == "down/thing"
     assert events[-1]["error"].code == "RUNTIME-014"
+
+
+def test_every_hook_payload_matches_the_typed_contract(tmp_path):
+    from typing import get_type_hints, is_typeddict
+
+    import pytest
+
+    from module_federation import FederationError, FederationRuntimePlugin, Shared, create_instance
+    from module_federation.build import build_project
+    from module_federation.server import serve_in_thread
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.federation]\nname = "remote"\n[tool.federation.exposes]\n"./value" = "value"\n'
+    )
+    (tmp_path / "value.py").write_text("import iniconfig\nvalue = iniconfig.__name__\n")
+    dist = build_project(tmp_path)
+
+    payload_types = {
+        name: get_type_hints(fn)["args"]
+        for name, fn in vars(FederationRuntimePlugin).items()
+        if callable(fn) and name != "apply" and not name.startswith("_")
+    }
+    observed = set()
+    failures = set()
+
+    def record(hook, schema):
+        assert is_typeddict(schema)
+
+        def listener(args):
+            assert args.keys() == schema.__annotations__.keys(), hook
+            observed.add(hook)
+            if args.get("error") is not None:
+                failures.add(hook)
+
+        return listener
+
+    plugin = {"name": "payload-recorder", **{name: record(name, schema) for name, schema in payload_types.items()}}
+    from module_federation import register_global_plugins
+
+    register_global_plugins([plugin])
+    server, base = serve_in_thread(dist)
+    try:
+        host = create_instance({
+            "name": "host",
+            "share_strategy": "loaded-first",
+            "remotes": [Remote("remote", f"{base}mf-manifest.json"), Remote("broken", f"{base}bad.json")],
+            "shared": {"sample": Shared(version="1.0.0", get=lambda: lambda: "shared")},
+        })
+        host.preload_remote(["remote"])
+        assert host.load_remote("remote/value").value == "iniconfig"
+        assert host.load_share("sample")() == "shared"
+        assert host.load_share("missing") is False
+        for request in ["remote/missing", "broken/value", "unknown/value"]:
+            with pytest.raises(FederationError):
+                host.load_remote(request)
+        runtime_hooks = set().union(*[
+            system.lifecycle_keys
+            for system in (host.hooks, host.loader_hook, host.remote_handler.hooks, host.shared_handler.hooks)
+        ])
+
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert observed == runtime_hooks == payload_types.keys()
+    assert {"after_get_expose", "after_load_entry", "after_load_remote", "after_match_remote", "error_load_remote"} <= failures

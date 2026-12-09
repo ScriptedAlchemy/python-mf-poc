@@ -56,7 +56,7 @@ def test_a_successful_load_emits_each_phase_in_order():
     assert events[0]["id"] == "@demo/main/say" and events[0]["expose"] == "./say"
     assert all(e.get("error") is None for e in events)
     assert events[-1]["id"] == "@demo/main/say" and events[-1]["expose"] == "./say"
-    assert entries and entries[0]["resource_context"]["resource_type"] == "remoteEntry"
+    assert entries and entries[0]["resource_context"]["resource_type"] == "remote_entry"
 
 
 def test_a_missing_expose_reports_available_exposes_and_reaches_after_load_remote():
@@ -133,7 +133,7 @@ def test_after_execute_factory_observer_receives_its_own_error():
 
     def observe(event):
         observed.append(event)
-        if "error" not in event:
+        if event["error"] is None:
             raise failure
 
     instance = ModuleFederation({

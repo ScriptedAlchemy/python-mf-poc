@@ -10,11 +10,64 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+from ..config import PluginReference, parse_runtime_plugins, reject_unknown_fields, resolve_runtime_plugins
 
 from ..runtime.errors import RUNTIME_013, coded_error
 
+if TYPE_CHECKING:
+    from ..runtime.types import UserOptions
+    from .container import Container
+
+
 ImportMode = Literal["installed", "bundled", False]
+
+
+_TOP = {"id", "name", "metaData", "shared", "remotes", "exposes", "python"}
+_META = {
+    "name", "type", "globalName", "publicPath", "getPublicPath", "ssrPublicPath", "buildInfo",
+    "remoteEntry", "ssrRemoteEntry", "types", "pluginVersion", "shareStrategy", "shareScope",
+}
+_BUILD_INFO = {"buildVersion", "buildName", "hash", "target", "plugins", "excludePlugins"}
+_ROWS = {
+    "shared": {
+        "id", "name", "version", "singleton", "requiredVersion", "strictVersion", "eager", "shareScope",
+        "import", "distribution", "hash", "assets", "layer", "fallback", "fallbackName", "fallbackType",
+    },
+    "remotes": {"federationContainerName", "moduleName", "alias", "entry", "version", "shareScope"},
+    "exposes": {"id", "name", "path", "module", "assets", "layer", "requiredShared"},
+}
+
+
+def _validate_fields(data: dict[str, Any]) -> None:
+    reject_unknown_fields(data, _TOP, "manifest")
+    meta = data["metaData"]
+    reject_unknown_fields(meta, _META, "manifest.metaData")
+    reject_unknown_fields(meta["buildInfo"], _BUILD_INFO, "manifest.metaData.buildInfo")
+    if "remoteEntry" in meta:
+        reject_unknown_fields(meta["remoteEntry"], {"name", "path", "type"}, "manifest.metaData.remoteEntry")
+    python = data["python"]
+    reject_unknown_fields(python, {"modules", "runtimePlugins"}, "manifest.python")
+    for index, module in enumerate(python["modules"]):
+        reject_unknown_fields(module, {"name", "file", "package"}, f"manifest.python.modules[{index}]")
+    for section, keys in _ROWS.items():
+        for index, row in enumerate(data[section]):
+            where = f"manifest.{section}[{index}]"
+            reject_unknown_fields(row, keys, where)
+            if "assets" in row:
+                reject_unknown_fields(row["assets"], {"js", "css"}, f"{where}.assets")
+                for kind, asset in row["assets"].items():
+                    reject_unknown_fields(asset, {"sync", "async"}, f"{where}.assets.{kind}")
+
+
+def initialize_container_options(container: Container, options: UserOptions) -> None:
+    try:
+        options.plugins = [*(options.plugins or []), *resolve_runtime_plugins(container.manifest.runtime_plugins, container.scope.require)]
+        container.instance.init_options(options)
+    except BaseException:
+        container.scope.dispose()
+        raise
 
 
 def is_relative_file(file: str) -> bool:
@@ -71,8 +124,12 @@ class Manifest:
     shared: list[ManifestShared]
     remotes: list[ManifestRemote]
     modules: dict[str, OwnedModule] = field(default_factory=dict)
+    runtime_plugins: list[PluginReference] = field(default_factory=list)
 
     def validate(self) -> None:
+        for plugin in self.runtime_plugins:
+            if plugin.module not in self.modules:
+                raise ValueError(f"runtimePlugins reference {plugin.reference!r} is not an owned module")
         for name, module in self.modules.items():
             if not all(part.isidentifier() for part in name.split(".")):
                 raise ValueError(f"Invalid module name {name!r}")
@@ -97,6 +154,7 @@ class Manifest:
     @classmethod
     def parse(cls, data: Any, where: str) -> Manifest:
         try:
+            _validate_fields(data)
             meta = data["metaData"]
             module_rows = data["python"]["modules"]
             modules = {m["name"]: OwnedModule(m["name"], m["file"], m["package"]) for m in module_rows}
@@ -130,6 +188,7 @@ class Manifest:
                     for r in data["remotes"]
                 ],
                 modules=modules,
+                runtime_plugins=parse_runtime_plugins(data["python"].get("runtimePlugins", []), "manifest.python.runtimePlugins"),
             )
             manifest.validate()
             return manifest
@@ -188,6 +247,7 @@ class Manifest:
                 for path, module in self.exposes.items()
             ],
             "python": {
+                **({"runtimePlugins": [spec.to_wire() for spec in self.runtime_plugins]} if self.runtime_plugins else {}),
                 "modules": [
                     {"name": m.name, "file": m.file, "package": m.package}
                     for m in sorted(self.modules.values(), key=lambda m: m.name)

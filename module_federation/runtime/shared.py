@@ -90,7 +90,7 @@ class SharedHandler:
                     "selected_shared": selected,
                     "shared": self.host.options.shared,
                     "share_scope_map": self.share_scope_map,
-                    "lifecycle": "loadShare",
+                    "lifecycle": "load_share",
                     "load_context": load_context,
                     "origin": self.host,
                 }
@@ -113,7 +113,7 @@ class SharedHandler:
                     "share_info": share_info,
                     "shared": self.host.options.shared,
                     "share_scope_map": self.share_scope_map,
-                    "lifecycle": "loadShare",
+                    "lifecycle": "load_share",
                     "origin": self.host,
                     "error": error,
                     "recovered": recovered,
@@ -182,6 +182,7 @@ class SharedHandler:
                 "initialized before loading shares.",
             )
             resolved = share_options_res
+            self.hooks.lifecycle.load_share.emit({**res, "load_context": load_context})
             registered = get_registered_share(
                 self.share_scope_map, pkg_name, resolved, self.hooks.lifecycle.resolve_share, load_context
             )
@@ -303,9 +304,9 @@ class SharedHandler:
         def init_remote_module(key: str) -> None:
             module = host.remote_handler.get_remote_module_and_options(key)[0]
             resource_context = {
-                "initiator": "loadShare",
+                "initiator": "load_share",
                 "id": key,
-                "resource_type": "remoteEntry",
+                "resource_type": "remote_entry",
                 "url": module.remote_info.entry,
             }
             entry = None
@@ -317,7 +318,9 @@ class SharedHandler:
                         "id": key,
                         "error": exc,
                         "from_": "runtime",
-                        "lifecycle": "beforeLoadShare",
+                        "lifecycle": "before_load_share",
+                        "options": host.options,
+                        "expose": None,
                         "remote": module.remote_info,
                         "origin": host,
                     }
