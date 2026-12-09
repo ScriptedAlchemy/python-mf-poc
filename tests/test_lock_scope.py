@@ -197,3 +197,44 @@ def test_a_version_another_thread_is_acquiring_is_not_replaced_by_a_later_regist
 
     outcomes = in_threads(lambda: a.load_share("lib"), same_version_from_a_later_name, timeout=5)
     assert outcomes == [("ok", first_factory), ("ok", True)]
+
+
+def test_a_record_replaced_between_its_selection_and_its_claim_is_not_acquired_too():
+    selected, replaced = threading.Event(), threading.Event()
+    acquired = []
+
+    def getter(name):
+        def get():
+            acquired.append(name)
+            return lambda: name
+
+        return get
+
+    def pause_after_selecting(args):
+        def resolver():
+            record = args["resolver"]()
+            selected.set()
+            assert replaced.wait(5)
+            return record
+
+        return {**args, "resolver": resolver}
+
+    def host(name, plugins=()):
+        return ModuleFederation(
+            {"name": name, "plugins": list(plugins), "shared": {"lib": Shared(version="1.0.0", get=getter(name))}}
+        )
+
+    a = host("a", [{"name": "pause", "resolve_share": pause_after_selecting}])
+    z = host("z")
+    z.init_share_scope_map("default", a.share_scope_map["default"])
+
+    def later_name_takes_the_slot_and_loads():
+        assert selected.wait(5)
+        try:
+            return z.load_share("lib")()
+        finally:
+            replaced.set()
+
+    outcomes = in_threads(lambda: a.load_share("lib")(), later_name_takes_the_slot_and_loads, timeout=5)
+    assert outcomes == [("ok", "z"), ("ok", "z")]
+    assert acquired == ["z"]
