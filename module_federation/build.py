@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -121,32 +122,51 @@ def _vendored_modules(files: list[tuple[Path, str]]) -> dict[str, OwnedModule]:
     return modules
 
 
-def _check_output(dist: Path) -> None:
+def _check_output(dist: Path) -> str | None:
     if dist.is_symlink() or (dist.exists() and not dist.is_dir()):
         raise BuildError(f"{dist} is not a federation build output or an empty directory")
     if not dist.exists() or not any(dist.iterdir()):
-        return
+        return None
     manifest_path = dist / "mf-manifest.json"
     try:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
         if manifest_path.is_symlink() or not data["metaData"]["pluginVersion"]:
             raise ValueError("Missing federation builder version")
-        Manifest.parse(data, str(manifest_path))
+        return Manifest.parse(data, str(manifest_path)).archive.file
     except (OSError, KeyError, TypeError, ValueError, FederationError) as exc:
         raise BuildError(f"{dist} is not a federation build output or an empty directory") from exc
 
 
-def _publish_output(stage: Path, dist: Path) -> None:
+@contextmanager
+def _publication_lock(dist: Path):
+    # All writers lock the same inode, including writers in other processes.
+    with dist.with_name(f".{dist.name}.lock").open("a+b") as lock:
+        if sys.platform == "win32":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _publish_output(stage: Path, dist: Path, old_archive: str | None) -> None:
     if not dist.exists():
         stage.replace(dist)
         return
-    previous = stage.with_name("previous")
-    dist.replace(previous)
+    archive, = stage.glob("*.zip")
+    archive.replace(dist / archive.name)
     try:
-        stage.replace(dist)
+        (stage / "mf-manifest.json").replace(dist / "mf-manifest.json")
     except OSError:
-        previous.replace(dist)
+        if archive.name != old_archive:
+            (dist / archive.name).unlink()
         raise
+    if old_archive and old_archive != archive.name:
+        (dist / old_archive).unlink(missing_ok=True)
 
 
 def build(config: FederationConfig, out: Path | None = None, remotes: dict[str, str] | None = None) -> Path:
@@ -156,14 +176,13 @@ def build(config: FederationConfig, out: Path | None = None, remotes: dict[str, 
     dist = requested.resolve()
     if dist == config.root or dist in config.root.parents:
         raise BuildError(f"Cannot replace the source project with build output at {dist}")
-    _check_output(dist)
     dist.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=f".{dist.name}-", dir=dist.parent) as directory:
+    with _publication_lock(dist), tempfile.TemporaryDirectory(prefix=f".{dist.name}-", dir=dist.parent) as directory:
+        old_archive = _check_output(dist)
         stage = Path(directory) / "output"
         stage.mkdir()
         _write_build(config, stage, dist, remotes)
-        _check_output(dist)
-        _publish_output(stage, dist)
+        _publish_output(stage, dist, old_archive)
     return dist
 
 

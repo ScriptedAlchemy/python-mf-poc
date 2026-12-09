@@ -93,3 +93,7 @@ def test_types_preserves_declarations_without_running_sources(tmp_path):
     assert ast.unparse(method.returns) == "bool"
     assert ast.get_docstring(method) == "Writes the document."
     assert ast.unparse(method.body[-1]) == "..."
+
+    (tmp_path / "pyproject.toml").write_text('[tool.federation]\nname = "consumer"\n')
+    assert main(["types", "--project", str(tmp_path)]) == 0
+    assert list(root.parent.iterdir()) == []

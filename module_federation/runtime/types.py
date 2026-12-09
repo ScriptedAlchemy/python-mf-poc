@@ -9,6 +9,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields
+from importlib._bootstrap import _DeadlockError, _ModuleLock
 from typing import Any, Literal, Protocol, TypedDict, Union
 
 from .errors import LOG_CATEGORY, FederationError
@@ -39,19 +40,15 @@ class Loading:
     acquisition stays failed; callers get the same exception again.
     """
 
-    __slots__ = ("_fn", "_state", "_value", "_owner", "_done", "__weakref__")
-
-    # Which Loading each blocked thread waits on. Together with each Loading's
-    # owner this is the wait-for graph a new waiter checks for a cycle.
-    _graph = threading.Lock()
-    _blocked: dict[int, Loading] = {}
+    __slots__ = ("_fn", "_state", "_value", "_owner", "_lock", "__weakref__")
 
     def __init__(self, fn: Callable[[], Any]) -> None:
         self._fn: Callable[[], Any] | None = fn
         self._state = "pending"
         self._value: Any = None
         self._owner: int | None = threading.get_ident()
-        self._done = threading.Event()
+        # Share acquisitions and real imports must participate in the same wait graph.
+        self._lock = _ModuleLock(f"federation acquisition {id(self):x}")
 
     @classmethod
     def resolved(cls, value: Any) -> Loading:
@@ -81,50 +78,36 @@ class Loading:
             return self._value
         if self._state == "rejected":
             raise self._value
-        me = threading.get_ident()
-        with Loading._graph:
-            run = self._state == "pending"
-            wait = self._state == "running"
-            if run:
-                self._state, self._owner = "running", me
-            elif wait:
-                owner = self._owner
-                if owner == me:
-                    raise CircularLoading(
-                        "Circular shared acquisition: a shared getter requested its own share.", self
-                    )
-                while (blocker := Loading._blocked.get(owner)) is not None:
-                    owner = blocker._owner
-                    if owner == me:
-                        raise CircularLoading(
-                            "Circular acquisition across threads: this thread would wait for an "
-                            "acquisition that is waiting for this thread.",
-                            self,
-                        )
-                Loading._blocked[me] = self
-        if run:
+        try:
+            self._lock.acquire()
+        except _DeadlockError as exc:
+            raise CircularLoading("Circular acquisition across threads.", self) from exc
+        try:
+            if self.settled:
+                return self.result()
+            if self.running_here:
+                raise CircularLoading("Circular shared acquisition: a shared getter requested its own share.", self)
+            self._state, self._owner = "running", threading.get_ident()
             assert self._fn is not None
             try:
                 value = self._fn()
+            except _DeadlockError as exc:
+                cycle = CircularLoading("Circular acquisition during import.", self)
+                self._settle("rejected", cycle)
+                raise cycle from exc
             except BaseException as exc:
                 self._settle("rejected", exc)
                 raise
             self._settle("fulfilled", value)
             return value
-        if wait:
-            try:
-                self._done.wait()
-            finally:
-                with Loading._graph:
-                    del Loading._blocked[me]
-        return self.result()
+        finally:
+            self._lock.release()
 
     def _settle(self, state: str, value: Any) -> None:
         self._fn = None
         self._value = value
         self._state = state
         self._owner = None
-        self._done.set()
 
 
 @dataclass

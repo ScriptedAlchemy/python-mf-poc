@@ -1,9 +1,12 @@
+import importlib
+import sys
 import threading
+from types import SimpleNamespace
 
 import pytest
 
 from module_federation.runtime.errors import FederationError
-from module_federation.runtime.types import Loading
+from module_federation.runtime.types import CircularLoading, Loading
 from support import in_threads
 
 
@@ -97,3 +100,38 @@ def test_a_three_thread_cycle_is_raised_not_hung():
     loadings.extend(Loading(waits_on(index)) for index in range(3))
     outcomes = in_threads(*(loading.result for loading in loadings))
     assert any(kind == "error" and isinstance(value, FederationError) for kind, value in outcomes)
+
+
+def test_real_import_and_shared_getter_detect_a_mixed_cycle(tmp_path, monkeypatch):
+    """Each thread owns one lock before either requests the other."""
+    barrier = threading.Barrier(2, timeout=5)
+    name = "mf_mixed_cycle_module"
+    (tmp_path / f"{name}.py").write_text(
+        "from mf_mixed_cycle_state import barrier, loading\n"
+        "from module_federation.runtime.types import CircularLoading\n"
+        "barrier.wait()\n"
+        "try:\n    result = loading.result()\n"
+        "except CircularLoading:\n    result = 'cycle'\n"
+        "complete = True\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    def getter():
+        barrier.wait()
+        module = importlib.import_module(name)
+        return "ready" if getattr(module, "complete", False) else "partial"
+
+    loading = Loading(getter)
+    monkeypatch.setitem(sys.modules, "mf_mixed_cycle_state", SimpleNamespace(barrier=barrier, loading=loading))
+    try:
+        imported, acquired = in_threads(lambda: importlib.import_module(name), loading.result)
+        assert imported[0] == "ok"
+        if imported[1].result == "cycle":
+            assert acquired == ("ok", "ready") or isinstance(acquired[1], CircularLoading)
+        else:
+            # CPython may break an import cycle by returning the executing module.
+            assert imported[1].result == "partial"
+            assert acquired == ("ok", "partial")
+        assert loading.settled
+    finally:
+        sys.modules.pop(name, None)

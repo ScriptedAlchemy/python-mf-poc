@@ -9,7 +9,6 @@ from keyword import iskeyword
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .build import _publish_output
 from .config import FederationConfig
 from .container.manifest import Manifest
 from .container.source import ArchivedSources, load_sources, resolve_entry
@@ -184,5 +183,14 @@ def generate_types(config: FederationConfig, overrides: dict[str, str]) -> Path:
             manifest, source = load_sources(location, origin, get_remote_info(remote))
             with source.archive:
                 _write_remote(stage, namespace, manifest, source)
-        _publish_output(stage, output)
+        if output.exists():
+            displaced = Path(directory) / "displaced"
+            output.replace(displaced)
+            try:
+                stage.replace(output)
+            except OSError:
+                displaced.replace(output)
+                raise
+        else:
+            stage.replace(output)
     return output

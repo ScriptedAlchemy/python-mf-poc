@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from zipfile import BadZipFile, ZipFile
 
-from ..runtime.errors import RUNTIME_003, RUNTIME_008, RUNTIME_013, RUNTIME_016, coded_error
+from ..runtime.errors import FederationError, RUNTIME_003, RUNTIME_008, RUNTIME_013, RUNTIME_016, coded_error
 from ..runtime.payloads import FetchOptions
 from .manifest import Manifest
 
@@ -100,14 +100,30 @@ def load_sources(
     remote_info: RemoteInfo | None = None,
     context: dict[str, Any] | None = None,
 ) -> tuple[Manifest, ArchivedSources]:
-    raw = _fetch(location, origin, remote_info, "manifest", context)
+    def read_manifest() -> Manifest:
+        raw = _fetch(location, origin, remote_info, "manifest", context)
+        try:
+            return Manifest.parse(json.loads(raw), location)
+        except ValueError as exc:
+            coded_error(RUNTIME_013, {"manifestUrl": location}, f"{type(exc).__name__}: {exc}")
+
+    def read_archive(manifest: Manifest) -> tuple[str, bytes]:
+        file = manifest.archive.file
+        url = resolve_entry(location, urllib.parse.quote(file) if is_url(location) else file)
+        return url, _fetch(url, origin, remote_info, "archive", context)
+
+    manifest = read_manifest()
     try:
-        manifest = Manifest.parse(json.loads(raw), location)
-    except ValueError as exc:
-        coded_error(RUNTIME_013, {"manifestUrl": location}, f"{type(exc).__name__}: {exc}")
-    file = manifest.archive.file
-    archive_url = resolve_entry(location, urllib.parse.quote(file) if is_url(location) else file)
-    contents = _fetch(archive_url, origin, remote_info, "archive", context)
+        archive_url, contents = read_archive(manifest)
+    except (FederationError, FileNotFoundError, urllib.error.HTTPError) as exc:
+        if isinstance(exc, FederationError) and exc.code != RUNTIME_008:
+            raise
+        # A rebuild may have retired the archive after we read its manifest.
+        current = read_manifest()
+        if current.archive == manifest.archive:
+            raise
+        manifest = current
+        archive_url, contents = read_archive(manifest)
     digest = sha256(contents).hexdigest()
     if digest != manifest.archive.sha256:
         coded_error(RUNTIME_016, {"archiveUrl": archive_url, "expectedDigest": manifest.archive.sha256, "actualDigest": digest})

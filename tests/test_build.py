@@ -3,6 +3,7 @@
 import importlib.metadata
 import json
 import sys
+from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
@@ -185,6 +186,71 @@ def test_successful_rebuild_replaces_old_sources(tmp_path):
     assert not old.exists() and new != old
     with ZipFile(new) as archive:
         assert "settings.py" not in archive.namelist()
+
+
+def test_manifest_points_to_readable_archive_at_every_publish_step(tmp_path, monkeypatch):
+    dist = build_project(write_project(tmp_path))
+    entry = dist / "mf-manifest.json"
+    observed = []
+    replace = Path.replace
+
+    def observe(path, target):
+        result = replace(path, target)
+        archive = json.loads(entry.read_bytes())["python"]["archive"]["file"]
+        with ZipFile(dist / archive) as contents:
+            observed.append(contents.read("settings.py"))
+        return result
+
+    monkeypatch.setattr(Path, "replace", observe)
+    (tmp_path / "settings.py").write_text("WAREHOUSE = 'south'")
+    build_project(tmp_path)
+    assert observed == [FILES["settings.py"].encode(), b"WAREHOUSE = 'south'"]
+
+
+def test_failed_manifest_switch_leaves_previous_release_readable(tmp_path, monkeypatch):
+    dist = build_project(write_project(tmp_path))
+    entry = dist / "mf-manifest.json"
+    previous = entry.read_bytes()
+    old, = dist.glob("*.zip")
+    replace = Path.replace
+
+    def interrupt(path, target):
+        if target == entry:
+            assert entry.read_bytes() == previous and old.is_file()
+            raise OSError("interrupted before manifest switch")
+        return replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", interrupt)
+    (tmp_path / "settings.py").write_text("WAREHOUSE = 'south'")
+    with pytest.raises(OSError, match="interrupted before manifest switch"):
+        build_project(tmp_path)
+    assert entry.read_bytes() == previous
+    assert set(dist.iterdir()) == {entry, old}
+
+
+def test_http_load_overlapping_rebuild_uses_one_complete_release(tmp_path):
+    dist = build_project(write_project(tmp_path))
+    old, = dist.glob("*.zip")
+    server, base = serve_in_thread(dist)
+    requests = []
+
+    def fetch(url, init, info):
+        requests.append(url)
+        if url == base + old.name:
+            (tmp_path / "settings.py").write_text("WAREHOUSE = 'south'")
+            build_project(tmp_path)
+
+    try:
+        host = create_instance({
+            "name": "host", "remotes": [Remote("inventory", base + "mf-manifest.json")],
+            "plugins": [{"name": "publish-during-load", "fetch": fetch}],
+        })
+        assert host.load_remote("inventory/api").report()["level"] == "widget:south"
+    finally:
+        server.shutdown()
+        server.server_close()
+    current, = dist.glob("*.zip")
+    assert requests == [base + "mf-manifest.json", base + old.name, base + "mf-manifest.json", base + current.name]
 
 
 @pytest.mark.parametrize(
