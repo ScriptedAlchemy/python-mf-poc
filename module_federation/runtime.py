@@ -15,7 +15,7 @@ from .discovery import discover_via_entry_points
 from .loader import load_module_from_path
 from .share_scope import create_share_scope, register_shared, resolve_shared
 
-log = logging.getLogger("python_federation.runtime")
+log = logging.getLogger("module_federation.runtime")
 
 
 class Federation:
@@ -86,7 +86,7 @@ class Federation:
             raise KeyError(
                 f"unknown remote {remote_name!r}; known={sorted(remotes)} "
                 f"(set [tool.federation.remotes] or entry point group "
-                f"python_federation.remotes)"
+                f"module_federation.remotes)"
             )
         url = remotes[remote_name]
         log.info("loading remote %s from %s", remote_name, url)

@@ -7,12 +7,12 @@ name = "mf-host-app"
 version = "1.0.0"
 description = "Example federation host"
 requires-python = ">=3.11"
-dependencies = ["python-federation"]
+dependencies = ["module-federation"]
 
 [project.scripts]
 mf-host = "host_app.app:main"
 
-[project.entry-points."python_federation.remotes"]
+[project.entry-points."module_federation.remotes"]
 remote_app = "host_app.remotes:REMOTE_APP"
 
 [tool.setuptools.packages.find]

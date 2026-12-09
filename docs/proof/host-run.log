@@ -1,5 +1,5 @@
-[host] init ok; shared mathutil INSTANCE_ID=mathutil-host-1.1.0 id=139800334412560
+[host] init ok; shared mathutil INSTANCE_ID=mathutil-host-1.1.0 id=139892415348496
 [host] get(remote_app, remote.widget) ok
 [host] widget.render() => 'widget(add=5, mul=20, math=mathutil-host-1.1.0)'
-[remote via widget] mathutil INSTANCE_ID=mathutil-host-1.1.0 id=139800334412560
+[remote via widget] mathutil INSTANCE_ID=mathutil-host-1.1.0 id=139892415348496
 [proof] shared mathutil deduped to ONE instance: True

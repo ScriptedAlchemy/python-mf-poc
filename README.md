@@ -1,4 +1,4 @@
-# python-mf-poc / python-federation
+# python-mf-poc / module-federation
 
 ## Question
 
@@ -6,11 +6,11 @@ Can the Module Federation container protocol ship as a **pip-installable** Pytho
 
 ## Design
 
-Distribution name: **`python-federation`** (`pyfederation` is taken on PyPI). Import: `python_federation`. CLI: `pyfederation`.
+Distribution name: **`module-federation`** (verified free on PyPI; `pyfederation` was taken). Import: `module_federation`. CLI: `federation`.
 
 1. Declare federation in `[tool.federation]` (pyproject.toml).
-2. `pyfederation build` writes `mf-manifest.json` / `.federation/registry.json`.
-3. `pyfederation serve` builds and HTTP-serves a remote project (stdlib `http.server`).
+2. `federation build` writes `mf-manifest.json` / `.federation/registry.json`.
+3. `federation serve` builds and HTTP-serves a remote project (stdlib `http.server`).
 4. Host: `Federation.load()` → `shared()` / `get(remote, expose)`.
 5. Remote modules: **zero** federation imports — plain `import mathutil`.
 
@@ -45,19 +45,19 @@ module = "mathutil"
 pip install -e .
 
 # remote: build + serve
-pyfederation serve --project examples/remote --port 8765
+federation serve --project examples/remote --port 8765
 
 # host (another shell): one-call API
 python examples/host/host_app/app.py
 # or:
-pyfederation run --project examples/host --remote remote_app --expose remote.widget
+federation run --project examples/host --remote remote_app --expose remote.widget
 ```
 
 Optional entry-point discovery after installing the example host:
 
 ```bash
 pip install -e ./examples/host
-# declares python_federation.remotes → host_app.remotes:REMOTE_APP
+# declares module_federation.remotes → host_app.remotes:REMOTE_APP
 ```
 
 Without that install, `[tool.federation.remotes]` in the host pyproject is enough.
@@ -73,7 +73,7 @@ Logs: `docs/proof/`. Notes: `docs/findings.md`.
 ## Layout
 
 ```
-python_federation/   # installable runtime + CLI
+module_federation/   # installable runtime + CLI
 examples/remote/     # config + plain modules
 examples/host/       # config + Federation.load app
 tests/

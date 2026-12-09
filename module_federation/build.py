@@ -9,7 +9,7 @@ from typing import Any
 
 from .config import FederationConfig, load_config, resolve_module_file
 
-log = logging.getLogger("python_federation.build")
+log = logging.getLogger("module_federation.build")
 
 
 def _rel(root: Path, path: Path) -> str:

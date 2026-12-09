@@ -3,6 +3,6 @@ test_config_cli_path_dedups_shared (tests.test_e2e.E2EFederationTests.test_confi
 test_caret_and_pick (tests.test_e2e.SemverTests.test_caret_and_pick) ... ok
 
 ----------------------------------------------------------------------
-Ran 3 tests in 0.030s
+Ran 3 tests in 0.504s
 
 OK

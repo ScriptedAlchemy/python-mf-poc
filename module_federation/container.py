@@ -13,7 +13,7 @@ from . import shadow
 from .loader import fetch_text, load_module_from_path, load_module_from_url
 from .share_scope import ShareScope, create_share_scope, register_shared, resolve_shared
 
-log = logging.getLogger("python_federation.container")
+log = logging.getLogger("module_federation.container")
 
 Factory = Callable[[], ModuleType]
 

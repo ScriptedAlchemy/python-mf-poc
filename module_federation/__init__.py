@@ -1,4 +1,4 @@
-"""python-federation — Module Federation container protocol for Python."""
+"""module-federation — Module Federation container protocol for Python."""
 
 __version__ = "0.2.0"
 

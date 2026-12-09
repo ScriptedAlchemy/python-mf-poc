@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from python_federation import Federation
+from module_federation import Federation
 
 ROOT = Path(__file__).resolve().parents[1]
 

@@ -1,4 +1,4 @@
-"""``pyfederation`` CLI: build | serve | run."""
+"""``federation`` CLI: build | serve | run."""
 
 from __future__ import annotations
 
@@ -77,7 +77,7 @@ def _config_path(project: Path) -> Path:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="pyfederation", description="Python Module Federation")
+    p = argparse.ArgumentParser(prog="federation", description="Python Module Federation")
     sub = p.add_subparsers(dest="command", required=True)
 
     b = sub.add_parser("build", help="generate mf-manifest.json / registry from config")

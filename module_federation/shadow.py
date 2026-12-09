@@ -12,7 +12,7 @@ from typing import Any, Iterator
 from .loader import ExistingModuleLoader
 
 _active_container: contextvars.ContextVar[str | None] = contextvars.ContextVar(
-    "python_federation_active_container", default=None
+    "module_federation_active_container", default=None
 )
 
 # container_id -> { module_name -> ModuleType }

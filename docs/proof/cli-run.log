@@ -1,9 +1,10 @@
-INFO python_federation.share: loaded shared mathutil@1.1.0 from host_app (id=139663992499920)
-INFO python_federation.runtime: eager shared mathutil@1.1.0 from host_app
-[host] shared mathutil id=139663992499920
+INFO module_federation.share: loaded shared mathutil@1.1.0 from host_app (id=140524214219968)
+INFO module_federation.runtime: eager shared mathutil@1.1.0 from host_app
+[host] shared mathutil id=140524214219968
 [host] loading remote_app/remote.widget
-INFO python_federation.runtime: loading remote remote_app from http://127.0.0.1:8765/mf-manifest.json
-INFO python_federation.container: init remote_app@1.0.0 into share scope (1 shared)
-INFO python_federation.loader: fetching module remote.widget from http://127.0.0.1:8765/widget.py
+INFO module_federation.discovery: discovered remotes via entry points: ['remote_app']
+INFO module_federation.runtime: loading remote remote_app from http://127.0.0.1:8765/mf-manifest.json
+INFO module_federation.container: init remote_app@1.0.0 into share scope (1 shared)
+INFO module_federation.loader: fetching module remote.widget from http://127.0.0.1:8765/widget.py
 [host] loaded remote.widget from remote_app
 [host] render => 'widget(add=5, mul=20, math=mathutil-host-1.1.0)'

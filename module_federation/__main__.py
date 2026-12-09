@@ -1,4 +1,4 @@
-"""python -m python_federation → pyfederation CLI."""
+"""python -m module_federation → federation CLI."""
 
 from .cli import main
 

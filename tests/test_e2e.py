@@ -10,10 +10,10 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from python_federation.build import build_project
-from python_federation.remote_server import serve_in_thread
-from python_federation.runtime import Federation
-from python_federation.semver import Version, pick_highest_compatible, satisfies
+from module_federation.build import build_project
+from module_federation.remote_server import serve_in_thread
+from module_federation.runtime import Federation
+from module_federation.semver import Version, pick_highest_compatible, satisfies
 
 
 class SemverTests(unittest.TestCase):

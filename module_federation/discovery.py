@@ -1,6 +1,6 @@
 """Discover remotes via entry points, then config / registry fallback.
 
-Entry-point group: ``python_federation.remotes`` (name → manifest URL string
+Entry-point group: ``module_federation.remotes`` (name → manifest URL string
 or zero-arg callable). Works after ``pip install -e`` of a host project that
 declares the group. Example host does this; see README.
 """
@@ -11,9 +11,9 @@ import json
 import logging
 from pathlib import Path
 
-log = logging.getLogger("python_federation.discovery")
+log = logging.getLogger("module_federation.discovery")
 
-ENTRY_POINT_GROUP = "python_federation.remotes"
+ENTRY_POINT_GROUP = "module_federation.remotes"
 
 
 def discover_via_entry_points() -> dict[str, str]:

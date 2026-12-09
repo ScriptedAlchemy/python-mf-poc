@@ -11,7 +11,7 @@ from importlib.machinery import ModuleSpec
 from types import ModuleType
 from typing import Any
 
-log = logging.getLogger("python_federation.loader")
+log = logging.getLogger("module_federation.loader")
 
 
 class ExistingModuleLoader(Loader):
