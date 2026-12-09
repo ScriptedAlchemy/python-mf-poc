@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 from .errors import RUNTIME_004, FederationError, assert_, coded_error, logger, warn
 from .global_state import FEDERATION, GLOBAL_LOADING, federation_lock
 from .hooks import PluginSystem, SeriesHook, SyncWaterfallHook
-from .module import Module, compose_remote_request_id, get_remote_entry_unique_key, get_remote_info
+from .module import Module, get_remote_entry_unique_key, get_remote_info
 from .share_utils import js_keys, remove_shared_version
 from .types import (
     DEFAULT_REMOTE_TYPE,
@@ -358,4 +358,4 @@ class RemoteHandler:
         del host.module_cache[name]
 
 
-__all__ = ["RemoteHandler", "RemoteMatch", "compose_remote_request_id", "match_remote", "match_remote_with_name_and_expose"]
+__all__ = ["RemoteHandler", "RemoteMatch", "match_remote", "match_remote_with_name_and_expose"]

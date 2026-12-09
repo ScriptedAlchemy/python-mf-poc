@@ -62,8 +62,7 @@ class _Finder(importlib.abc.MetaPathFinder):
         local = ".".join(parts[2:])
         if scope is None or local not in scope.owned:
             return None
-        spec = ModuleSpec(fullname, _Require(scope, local), is_package=scope.owned[local].package)
-        return spec
+        return ModuleSpec(fullname, _Require(scope, local), is_package=scope.owned[local].package)
 
 
 _FINDER = _Finder()
@@ -175,9 +174,6 @@ class ContainerScope:
             setattr(parent, leaf, module)
             self._ready.add(local)
             return module
-
-    def owns(self, local: str) -> bool:
-        return local in self.owned
 
     def dispose(self) -> None:
         """Purges this container's ``__mf__`` modules; the prefix is never reused."""

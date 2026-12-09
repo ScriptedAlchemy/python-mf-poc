@@ -60,13 +60,13 @@ def get_remote_entry_unique_key(remote_info: RemoteInfo) -> str:
     return f"{remote_info.name}:{entry if isinstance(entry, str) else f'<object {id(entry):#x}>'}"
 
 
-def _entry_error_args(remote_info: RemoteInfo) -> dict[str, Any]:
+def _entry_url(remote_info: RemoteInfo) -> str:
     entry = remote_info.entry
-    return {
-        "remoteName": remote_info.name,
-        "remoteEntryUrl": entry if isinstance(entry, str) else repr(entry),
-        "remoteEntryKey": remote_info.name,
-    }
+    return entry if isinstance(entry, str) else repr(entry)
+
+
+def _entry_error_args(remote_info: RemoteInfo) -> dict[str, Any]:
+    return {"remoteName": remote_info.name, "remoteEntryUrl": _entry_url(remote_info), "remoteEntryKey": remote_info.name}
 
 
 def _load_module_entry(remote_info: RemoteInfo) -> RemoteEntryExports:
@@ -271,7 +271,7 @@ class Module:
             error_args = {
                 "hostName": self.host.name,
                 "remoteName": self.remote_info.name,
-                "remoteEntryUrl": _entry_error_args(self.remote_info)["remoteEntryUrl"],
+                "remoteEntryUrl": _entry_url(self.remote_info),
                 "remoteEntryKey": self.remote_info.name,
             }
             if not callable(getattr(entry, "init", None)):
@@ -334,7 +334,7 @@ class Module:
                     {
                         "hostName": self.host.name,
                         "remoteName": self.remote_info.name,
-                        "remoteEntryUrl": _entry_error_args(self.remote_info)["remoteEntryUrl"],
+                        "remoteEntryUrl": _entry_url(self.remote_info),
                         "expose": expose,
                         "requestId": id,
                         "availableExposes": ",".join(exposes) if exposes else None,

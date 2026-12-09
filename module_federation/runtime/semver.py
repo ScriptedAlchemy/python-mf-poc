@@ -329,13 +329,3 @@ def satisfy(version: str, range_: str) -> bool:
             continue
     return False
 
-
-def is_legally_version(version: str) -> bool:
-    return bool(
-        re.match(
-            r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?"
-            r"(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$",
-            version,
-            re.ASCII,
-        )
-    )
