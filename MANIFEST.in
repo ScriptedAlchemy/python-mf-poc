@@ -1,0 +1,13 @@
+include AGENTS.md CONTRIBUTING.md
+recursive-include tests *.py
+recursive-include examples *.py *.toml
+# Example projects may have local artifacts after their tests or demos run.
+prune examples/*/*/.federation
+prune examples/*/*/.venv*
+prune examples/*/*/venv
+prune examples/*/*/dist
+prune examples/*/*/build
+include tools/archive_probe.py tools/check_distribution.py
+include tools/oracle/replay.py tools/oracle/oracle.cjs
+include tools/oracle/oracle.json tools/oracle/oracle-sparse.json
+recursive-include .github/workflows *.yml
