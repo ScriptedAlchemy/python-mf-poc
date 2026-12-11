@@ -111,6 +111,7 @@ class ReleaseManager:
         self._preparing_threads: dict[int, int] = {}
         self._history: deque[dict[str, Any]] = deque(maxlen=history_limit)
         self._cleanup_failures: deque[str] = deque(maxlen=max(1, history_limit))
+        self._close_waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = []
 
     def _state(self, release: Release) -> _State:
         with self._condition:
@@ -167,6 +168,8 @@ class ReleaseManager:
                 if self._closed:
                     raise RuntimeError("Release manager closed while the candidate was preparing")
                 state = self._states[candidate]
+                if state.status != "preparing":
+                    raise RuntimeError(f"Release {candidate.registration!r} was retired while the candidate was preparing")
                 state.preparing, state.status = False, "prepared"
                 state.preparer_thread = None
             return candidate
@@ -189,6 +192,7 @@ class ReleaseManager:
                 if not self._preparing_threads[thread]:
                     del self._preparing_threads[thread]
                 self._condition.notify_all()
+            self._notify_closed()
 
     async def aprepare(self, remote: Remote, **kwargs: Any) -> Release:
         task = asyncio.create_task(asyncio.to_thread(self.prepare, remote, **kwargs))
@@ -317,13 +321,24 @@ class ReleaseManager:
                 self._cleanup_failures.append(str(error))
             waiters, state.waiters = state.waiters, []
             self._condition.notify_all()
+        self._notify_waiters(waiters)
+        self._notify_closed()
+        if error is not None and raise_errors:
+            raise error
+
+    def _notify_waiters(self, waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]]) -> None:
         for loop, future in waiters:
             try:
                 loop.call_soon_threadsafe(self._notify, future)
             except RuntimeError:
                 pass  # A caller may have closed its event loop while retiring.
-        if error is not None and raise_errors:
-            raise error
+
+    def _notify_closed(self) -> None:
+        with self._condition:
+            if not self._closed or self._preparing or self._states:
+                return
+            waiters, self._close_waiters = self._close_waiters, []
+        self._notify_waiters(waiters)
 
     @staticmethod
     def _notify(future: asyncio.Future[None]) -> None:
@@ -375,6 +390,14 @@ class ReleaseManager:
         Calling this repeatedly never repeats application cleanup. Do not wait
         while holding a lease that the same thread/task must release.
         """
+        self._close_releases(self._start_close(wait))
+        if wait:
+            with self._condition:
+                if not self._condition.wait_for(lambda: not self._preparing and not self._states, timeout):
+                    raise TimeoutError("Release manager still has preparations, leases, or cleanup in progress")
+        self._raise_cleanup_errors()
+
+    def _start_close(self, wait: bool) -> list[Release]:
         with self._condition:
             if wait and (threading.get_ident() in self._preparing_threads or
                          any(state.finalizer_thread == threading.get_ident() for state in self._states.values())):
@@ -385,21 +408,51 @@ class ReleaseManager:
             for state in self._states.values():
                 if state.status != "retired":
                     state.status = "retiring"
+            return releases
+
+    def _close_releases(self, releases: list[Release]) -> None:
         for release in releases:
             self._finalize(release, raise_errors=False)
-        if wait:
-            with self._condition:
-                if not self._condition.wait_for(
-                    lambda: not self._preparing and all(s.status == "retired" for s in self._states.values()), timeout
-                ):
-                    raise TimeoutError("Release manager still has preparations, leases, or cleanup in progress")
+
+    def _raise_cleanup_errors(self) -> None:
         with self._condition:
             errors = [RuntimeError(message) for message in self._cleanup_failures]
         if errors:
             raise ExceptionGroup("Release cleanup failed", errors)
 
     async def aclose(self, *, wait: bool = False, timeout: float | None = None) -> None:
-        await self._async_operation(self.close, wait=wait, timeout=timeout)
+        releases = self._start_close(wait)
+
+        async def finish() -> None:
+            await asyncio.to_thread(self._close_releases, releases)
+            if wait:
+                await self._await_closed(timeout)
+            self._raise_cleanup_errors()
+
+        task = asyncio.create_task(finish())
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await _finish(task)
+            raise
+
+    async def _await_closed(self, timeout: float | None) -> None:
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[None] = loop.create_future()
+        waiter = loop, future
+        with self._condition:
+            if not self._preparing and not self._states:
+                future.set_result(None)
+            else:
+                self._close_waiters.append(waiter)
+        try:
+            await asyncio.wait_for(future, timeout)
+        except TimeoutError:
+            raise TimeoutError("Release manager still has preparations, leases, or cleanup in progress") from None
+        finally:
+            with self._condition:
+                if waiter in self._close_waiters:
+                    self._close_waiters.remove(waiter)
 
     @staticmethod
     async def _async_operation(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:

@@ -17,7 +17,7 @@ from .runtime.core import ModuleFederation
 from .runtime.global_state import FEDERATION, federation_lock
 from .runtime.semver import satisfy
 from .runtime.share_utils import _default_share, _first_versions, get_target_shared_options, is_loaded, js_keys
-from .runtime.types import ShareConfig, ShareRequest, Shared
+from .runtime.types import ShareConfig, ShareRequest, Shared, ShareStrategy
 
 
 def _provider(record: Shared) -> dict[str, Any]:
@@ -82,8 +82,8 @@ def snapshot(host: ModuleFederation) -> dict[str, Any]:
         bound_entries = {id(module.remote_entry_exports): module.remote_entry_exports
                          for instance in FEDERATION.live_instances for module in instance.module_cache.values()
                          if module.remote_entry_exports is not None}
-    for remote, entry in zip(remotes, entries):
-        remote.update(_manifest(entry))
+    for remote_info, entry in zip(remotes, entries):
+        remote_info.update(_manifest(entry))
     provider_releases = {}
     for entry in bound_entries.values():
         info = _manifest(entry)
@@ -100,7 +100,7 @@ def explain_share(
     scope: str | None = None,
     required_version: str | bool | None = None,
     singleton: bool | None = None,
-    strategy: str | None = None,
+    strategy: ShareStrategy | None = None,
 ) -> dict[str, Any]:
     """Preview the default selection against providers already registered.
 
@@ -118,15 +118,16 @@ def explain_share(
         request = get_target_shared_options(package, None, host.options.shared)
         declared = request.share_config is not None
         request = copy.copy(request)
-        request.share_config = copy.copy(request.share_config) if declared else ShareConfig(required_version=False)
+        config = copy.copy(request.share_config) if request.share_config is not None else ShareConfig(required_version=False)
+        request.share_config = config
         if scope is not None:
             request.scope = [scope]
         elif request.scope is None:
             request.scope = ["default"]
         if required_version is not None:
-            request.share_config.required_version = required_version
+            config.required_version = required_version
         if singleton is not None:
-            request.share_config.singleton = singleton
+            config.singleton = singleton
         request.strategy = strategy or request.strategy or host.options.share_strategy
         plugins = any(
             getattr(host.shared_handler.hooks.lifecycle, name).listeners

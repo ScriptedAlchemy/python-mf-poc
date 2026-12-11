@@ -2,6 +2,7 @@ import asyncio
 import gc
 import sys
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
 import pytest
@@ -59,6 +60,34 @@ def test_failed_validation_preserves_active_and_cleans_the_candidate(tmp_path):
     assert manager.active("catalog") is first
     assert [item.name for item in manager.host.options.remotes] == [first.registration]
     manager.close()
+
+
+@pytest.mark.parametrize("other_thread", [False, True])
+def test_retirement_during_validation_is_honored_after_the_validator_returns(tmp_path, other_thread):
+    manager = ReleaseManager(create_instance({"name": "host"}))
+    active = manager.prepare(remote(tmp_path, 1), exposes=["widget"])
+    manager.promote(active)
+    candidates, cleaned = [], []
+
+    def validate(release):
+        candidates.append(release)
+        if other_thread:
+            spawn(lambda: manager.retire(release)).result(5)
+        else:
+            manager.retire(release)
+        assert release.status == "retiring"
+        assert release.exports["widget"].later() == 2
+        assert cleaned == []
+
+    with pytest.raises(RuntimeError, match="retired while the candidate was preparing"):
+        manager.prepare(remote(tmp_path, 2), exposes=["widget"], validate=validate,
+                        cleanup=lambda release: cleaned.append(release.exports["widget"].later()))
+    assert manager.active("catalog") is active
+    assert [item.name for item in manager.host.options.remotes] == [active.registration]
+    assert candidates[0].status == "retired"
+    manager.retire(candidates[0])
+    assert cleaned == [2]
+    manager.close(wait=True)
 
 
 def test_a_missing_expose_does_not_leave_a_preparation_registered():
@@ -210,11 +239,19 @@ def test_retired_release_exports_are_not_kept_alive_by_the_manager():
     manager.close(wait=True)
 
 
-def test_validator_cannot_wait_for_its_own_manager_shutdown():
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_validator_cannot_wait_for_its_own_manager_shutdown(asynchronous):
     manager = ReleaseManager(create_instance({"name": "host"}))
+
+    def validate(release):
+        if asynchronous:
+            asyncio.run(manager.aclose(wait=True))
+        else:
+            manager.close(wait=True)
+
     with pytest.raises(RuntimeError, match="Cannot wait for manager shutdown"):
         manager.prepare(Remote("catalog", StaticContainer({".": lambda: 1}), type="module"),
-                        validate=lambda release: manager.close(wait=True))
+                        validate=validate)
     assert not manager.host.options.remotes
     manager.close(wait=True)
 
@@ -246,5 +283,51 @@ def test_async_retirement_wait_is_notified_after_the_final_lease():
             assert not waiting.done()
         await waiting
         await manager.aclose(wait=True)
+
+    asyncio.run(scenario())
+
+
+def test_async_shutdown_does_not_occupy_the_worker_needed_to_release_a_lease():
+    async def scenario():
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
+        manager = ReleaseManager(create_instance({"name": "host"}))
+        release = await manager.aprepare(Remote("catalog", StaticContainer({".": lambda: 1}), type="module"))
+        await manager.apromote(release)
+        async with manager.alease("catalog"):
+            closing = asyncio.create_task(manager.aclose(wait=True, timeout=2))
+            while not manager.snapshot()["closed"]:
+                await asyncio.sleep(0)
+        await closing
+        assert release.status == "retired"
+        assert not manager.host.options.remotes
+
+    asyncio.run(scenario())
+
+
+def test_async_shutdown_waits_for_preparing_candidates_to_clean_up():
+    async def scenario():
+        manager = ReleaseManager(create_instance({"name": "host"}))
+        started, finish = Event(), Event()
+        cleaned = []
+
+        def validate(release):
+            started.set()
+            assert finish.wait(5)
+
+        preparing = asyncio.create_task(manager.aprepare(
+            Remote("catalog", StaticContainer({".": lambda: 1}), type="module"),
+            validate=validate, cleanup=lambda release: cleaned.append(release.registration),
+        ))
+        assert await asyncio.to_thread(started.wait, 5)
+        closing = asyncio.create_task(manager.aclose(wait=True, timeout=2))
+        while not manager.snapshot()["closed"]:
+            await asyncio.sleep(0)
+        assert not closing.done()
+        finish.set()
+        with pytest.raises(RuntimeError, match="closed while"):
+            await preparing
+        await closing
+        assert len(cleaned) == 1
+        assert not manager.host.options.remotes
 
     asyncio.run(scenario())
