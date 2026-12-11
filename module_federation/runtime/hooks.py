@@ -10,23 +10,64 @@ unchanged counts as "no result".
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from inspect import signature
+from inspect import isasyncgen, isasyncgenfunction, isawaitable, iscoroutine, iscoroutinefunction, signature
 from types import SimpleNamespace
+from threading import RLock
 from typing import Any
 
 from .errors import assert_, error, warn
+
+
+class SynchronousCallbackError(TypeError):
+    """An async callback was supplied to the synchronous runtime pipeline."""
+
+
+def require_sync_callback(fn: Callable[..., Any], context: str) -> None:
+    if any(check(target) for check in (iscoroutinefunction, isasyncgenfunction) for target in (fn, getattr(fn, "__call__", None))):
+        raise SynchronousCallbackError(
+            f"{context} must be synchronous; async callbacks are not awaited. "
+            "Use a synchronous callback. aload_remote/aload_share run the same pipeline in a worker thread."
+        )
+
+
+def require_sync_result(value: Any, context: str) -> Any:
+    if isawaitable(value) or isasyncgen(value):
+        # A newly returned coroutine has not been scheduled. Close it so this
+        # useful diagnostic does not also produce an unawaited-coroutine warning.
+        # Futures/tasks may be owned by an application; never cancel those here.
+        if iscoroutine(value):
+            value.close()
+        kind = "an async generator" if isasyncgen(value) else "an awaitable"
+        raise SynchronousCallbackError(f"{context} returned {kind}; the runtime requires a synchronous result.")
+    return value
+
+
+def call_sync(fn: Callable[..., Any], context: str, *args: Any, **kwargs: Any) -> Any:
+    require_sync_callback(fn, context)
+    return require_sync_result(fn(*args, **kwargs), context)
 
 
 class SyncHook:
     def __init__(self, type_: str = "") -> None:
         self.type = type_
         self.listeners: dict[Callable[..., Any], None] = {}
+        self._listener_lock = RLock()
 
-    def on(self, fn: Callable[..., Any]) -> None:
+    def on(self, fn: Callable[..., Any], *, prepend: bool = False) -> None:
         if callable(fn):
-            self.listeners[fn] = None
+            require_sync_callback(fn, f"Hook {self.type or type(self).__name__!r}")
+            with self._listener_lock:
+                if prepend:
+                    self.listeners = {fn: None, **self.listeners}
+                else:
+                    self.listeners[fn] = None
+
+    def _listeners(self) -> list[Callable[..., Any]]:
+        with self._listener_lock:
+            return list(self.listeners)
 
     def once(self, fn: Callable[..., Any]) -> None:
+        require_sync_callback(fn, f"Hook {self.type or type(self).__name__!r}")
         def wrapper(*args: Any) -> Any:
             self.remove(wrapper)
             return fn(*args)
@@ -35,17 +76,19 @@ class SyncHook:
 
     def emit(self, *data: Any) -> Any:
         result = None
-        for fn in list(self.listeners):
-            next_result = fn(*data)
+        for fn in self._listeners():
+            next_result = call_sync(fn, f"Hook {self.type or type(self).__name__!r}", *data)
             if next_result is not None:
                 result = next_result
         return result
 
     def remove(self, fn: Callable[..., Any]) -> None:
-        self.listeners.pop(fn, None)
+        with self._listener_lock:
+            self.listeners.pop(fn, None)
 
     def remove_all(self) -> None:
-        self.listeners.clear()
+        with self._listener_lock:
+            self.listeners.clear()
 
 
 class SeriesHook(SyncHook):
@@ -54,10 +97,10 @@ class SeriesHook(SyncHook):
 
     def emit(self, *data: Any) -> Any:
         prev: Any = None
-        for fn in list(self.listeners):
+        for fn in self._listeners():
             if prev is False:
                 return False
-            result = self._invoke(fn, data)
+            result = require_sync_result(self._invoke(fn, data), f"Hook {self.type or type(self).__name__!r}")
             if result is None or (len(data) == 1 and result is data[0]):
                 continue
             prev = result
@@ -98,9 +141,9 @@ class SyncWaterfallHook(SyncHook):
     def emit(self, data: dict[str, Any]) -> dict[str, Any]:  # type: ignore[override]
         if not isinstance(data, Mapping):
             error(f'The data for the "{self.type}" hook should be an object.')
-        for fn in list(self.listeners):
+        for fn in self._listeners():
             try:
-                temp = fn(data)
+                temp = call_sync(fn, f"Hook {self.type!r}", data)
                 if temp is None:
                     continue
                 if check_return_data(data, temp):
@@ -123,8 +166,8 @@ class ResolveImportHook(SyncWaterfallHook):
         self._on_change = on_change
         on_change(bool(self.listeners))
 
-    def on(self, fn: Callable[..., Any]) -> None:
-        super().on(fn)
+    def on(self, fn: Callable[..., Any], *, prepend: bool = False) -> None:
+        super().on(fn, prepend=prepend)
         if self._on_change is not None:
             self._on_change(bool(self.listeners))
 
@@ -151,6 +194,9 @@ def plugin_name(plugin: Any) -> Any:
 
 class PluginSystem:
     def __init__(self, lifecycle: dict[str, SyncHook]) -> None:
+        for key, hook in lifecycle.items():
+            if not hook.type:
+                hook.type = key
         self.lifecycle = SimpleNamespace(**lifecycle)
         self.lifecycle_keys = list(lifecycle)
         self.registered_plugins: dict[str, Any] = {}
@@ -160,9 +206,12 @@ class PluginSystem:
         name = plugin_name(plugin)
         assert_(name, "A name must be provided by the plugin.")
         if name not in self.registered_plugins:
+            handlers = {key: plugin_member(plugin, key) for key in self.lifecycle_keys}
+            for key, handler in handlers.items():
+                if callable(handler):
+                    require_sync_callback(handler, f"Plugin {name!r} hook {key!r}")
             self.registered_plugins[name] = plugin
-            for key in self.lifecycle_keys:
-                handler = plugin_member(plugin, key)
+            for key, handler in handlers.items():
                 if callable(handler):
                     getattr(self.lifecycle, key).on(handler)
 

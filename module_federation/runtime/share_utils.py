@@ -10,7 +10,7 @@ from typing import Any
 
 from .errors import error, warn
 from .global_state import federation_lock
-from .hooks import SyncWaterfallHook
+from .hooks import SyncWaterfallHook, call_sync
 from .semver import js_number, satisfy
 from .types import (
     DEFAULT_SCOPE,
@@ -272,7 +272,7 @@ def get_registered_share(
         "load_context": load_context,
     }
     resolved = resolve_share.emit(params) or params
-    shared = resolved["resolver"]()
+    shared = call_sync(resolved["resolver"], f"Shared resolver for {pkg_name!r}")
     return shared, bool(defaults) and defaults[-1] is shared
 
 
@@ -308,7 +308,7 @@ def get_target_shared_options(
 
     resolver = (extra_options.resolver if extra_options else None) or default_resolver
     custom = extra_options.custom_share_info if extra_options else None
-    return _merge_custom(resolver(share_infos.get(pkg_name)), custom)
+    return _merge_custom(call_sync(resolver, f"Shared options resolver for {pkg_name!r}", share_infos.get(pkg_name)), custom)
 
 
 def add_use_in(shared: Shared, from_: str, consumer: object) -> None:

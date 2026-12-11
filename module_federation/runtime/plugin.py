@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from . import payloads
 from .errors import assert_, warn
 from .global_state import get_global_host_plugins
-from .hooks import plugin_member, plugin_name
+from .hooks import call_sync, plugin_member, plugin_name, require_sync_callback
 from .types import Factory, RemoteEntryExports, js_falsy
 
 if TYPE_CHECKING:
@@ -148,7 +148,7 @@ def instantiate_plugin(target: Any, options: dict[str, Any] | None = None) -> An
             params.bind(*args)
         except TypeError:
             raise TypeError("plugin factory must accept zero or one argument") from None
-    plugin = target(*args)
+    plugin = call_sync(target, "Plugin factory", *args)
     if not plugin_name(plugin):
         raise TypeError("plugin factory must return a named plugin")
     return plugin
@@ -184,6 +184,7 @@ def _instance_plugin(plugin: Any, instance_hooks: Any, hook_names: set[str]) -> 
         if isinstance(source, FederationRuntimePlugin) and getattr(handler, "__func__", None) is getattr(FederationRuntimePlugin, key):
             continue
         if callable(handler):
+            require_sync_callback(handler, f"Plugin {hooks['name']!r} hook {key!r}")
             hooks[key] = handler
     return hooks
 
@@ -204,7 +205,7 @@ def register_plugins(plugins: list[Any] | None, instance: ModuleFederation) -> l
             continue
         apply = plugin_member(plugin, "apply")
         _warn_unknown_members(plugin, name, hook_names)
-        instance_hooks = apply(instance) if callable(apply) else None
+        instance_hooks = call_sync(apply, f"Plugin {name!r} apply", instance) if callable(apply) else None
         if instance_hooks is not None and instance_hooks is not plugin:
             _warn_unknown_members(instance_hooks, name, hook_names)
         instance_plugin = _instance_plugin(plugin, instance_hooks, hook_names)

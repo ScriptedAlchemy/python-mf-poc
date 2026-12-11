@@ -1,0 +1,70 @@
+[
+  {
+    "id": "multiple-packages-and-named-scopes",
+    "instances": [
+      {"name": "host", "shared": {"alpha": [{"version": "1.0.0"}], "beta": [{"version": "1.0.0", "scope": ["blue"]}], "gamma": [{"version": "3.0.0", "scope": ["green"]}]}},
+      {"name": "remote", "shared": {"beta": [{"version": "2.0.0", "scope": ["blue"]}], "delta": [{"version": "1.5.0", "scope": ["blue"]}]}}
+    ],
+    "links": [{"host": "host", "remote": "remote", "scope": "blue"}],
+    "steps": [
+      {"op": "loadShare", "instance": "host", "package": "alpha"},
+      {"op": "loadShare", "instance": "host", "package": "beta"},
+      {"op": "loadShare", "instance": "host", "package": "gamma"},
+      {"op": "loadShare", "instance": "host", "package": "delta", "scope": "blue", "required": "^1"},
+      {"op": "loadShare", "instance": "remote", "package": "beta"}
+    ]
+  },
+  {
+    "id": "singletons-are-per-scope",
+    "instances": [{"name": "host", "shared": {"lib": [{"version": "1.0.0", "scope": ["blue"], "singleton": true}, {"version": "2.0.0", "scope": ["green"], "singleton": true}]}}],
+    "steps": [
+      {"op": "loadShare", "instance": "host", "package": "lib", "scope": "blue", "required": false},
+      {"op": "loadShare", "instance": "host", "package": "lib", "scope": "green", "required": false},
+      {"op": "registerShare", "instance": "host", "package": "lib", "record": {"version": "3.0.0", "scope": ["blue"], "singleton": true}},
+      {"op": "loadShare", "instance": "host", "package": "lib", "scope": "blue", "required": false}
+    ]
+  },
+  {
+    "id": "alias-force-replacement",
+    "instances": [{"name": "host"}, {"name": "release1"}, {"name": "release2"}],
+    "links": [{"host": "host", "remote": "release1", "name": "catalog", "alias": "shop"}],
+    "steps": [
+      {"op": "loadRemote", "instance": "host", "id": "shop/widget"},
+      {"op": "wire", "host": "host", "remote": "release2", "name": "catalog", "alias": "shop", "force": true},
+      {"op": "loadRemote", "instance": "host", "id": "shop/widget"},
+      {"op": "loadRemote", "instance": "host", "id": "catalog/widget"}
+    ]
+  },
+  {
+    "id": "getter-failure-cache-and-remote-recovery",
+    "instances": [{"name": "host", "recover": "fallback", "shared": {"broken": [{"version": "1.0.0", "fail": "provider unavailable"}], "healthy": [{"version": "2.0.0"}]}}, {"name": "remote"}],
+    "links": [{"host": "host", "remote": "remote"}],
+    "steps": [
+      {"op": "loadShare", "instance": "host", "package": "broken"},
+      {"op": "loadShare", "instance": "host", "package": "broken"},
+      {"op": "loadShare", "instance": "host", "package": "healthy"},
+      {"op": "loadRemote", "instance": "host", "id": "remote/broken"},
+      {"op": "loadRemote", "instance": "host", "id": "remote/healthy"}
+    ]
+  },
+  {
+    "id": "nested-initialization-cycle",
+    "instances": [{"name": "host", "shared": {"alpha": [{"version": "1.0.0"}]}}, {"name": "child", "shared": {"beta": [{"version": "2.0.0"}]}}],
+    "links": [{"host": "host", "remote": "child"}, {"host": "child", "remote": "host"}],
+    "steps": [
+      {"op": "initialize", "instance": "host"},
+      {"op": "loadShare", "instance": "host", "package": "beta", "scope": "default", "required": "^2"},
+      {"op": "loadShare", "instance": "child", "package": "alpha", "scope": "default", "required": "^1"},
+      {"op": "loadRemote", "instance": "host", "id": "child/value"}
+    ]
+  },
+  {
+    "id": "strict-singleton-mismatch-and-independent-package",
+    "instances": [{"name": "host", "shared": {"lib": [{"version": "1.0.0", "singleton": true, "strict": true, "required": "^2"}], "other": [{"version": "4.0.0", "scope": ["isolated"]}]}}],
+    "steps": [
+      {"op": "loadShare", "instance": "host", "package": "lib"},
+      {"op": "loadShare", "instance": "host", "package": "other"},
+      {"op": "loadShare", "instance": "host", "package": "missing", "scope": "isolated", "required": "^1"}
+    ]
+  }
+]

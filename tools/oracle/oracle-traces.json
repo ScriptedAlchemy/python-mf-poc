@@ -1,0 +1,572 @@
+{
+  "upstream": "module-federation/core@2f10c6cfe89354c7d6a093f7b006acd9ef99333d (v2.9.7)",
+  "scenarios": [
+    {
+      "id": "multiple-packages-and-named-scopes",
+      "results": [
+        {
+          "value": "host/alpha@1.0.0",
+          "warned": false,
+          "events": [
+            {
+              "kind": "share",
+              "host": "host",
+              "package": "alpha",
+              "provider": "host",
+              "version": "1.0.0"
+            }
+          ]
+        },
+        {
+          "value": "host/beta@1.0.0",
+          "warned": false,
+          "events": [
+            {
+              "kind": "share",
+              "host": "host",
+              "package": "beta",
+              "provider": "host",
+              "version": "1.0.0"
+            }
+          ]
+        },
+        {
+          "value": "host/gamma@3.0.0",
+          "warned": false,
+          "events": [
+            {
+              "kind": "share",
+              "host": "host",
+              "package": "gamma",
+              "provider": "host",
+              "version": "3.0.0"
+            }
+          ]
+        },
+        {
+          "value": false,
+          "warned": false,
+          "events": [
+            {
+              "kind": "share_error",
+              "host": "host",
+              "package": "delta",
+              "error": null,
+              "recovered": true
+            }
+          ]
+        },
+        {
+          "value": "remote/beta@2.0.0",
+          "warned": false,
+          "events": [
+            {
+              "kind": "share",
+              "host": "remote",
+              "package": "beta",
+              "provider": "remote",
+              "version": "2.0.0"
+            }
+          ]
+        }
+      ],
+      "scopes": {
+        "host": {
+          "default": {
+            "alpha": {
+              "1.0.0": {
+                "provider": "host",
+                "loaded": true,
+                "consumers": [
+                  "host"
+                ]
+              }
+            },
+            "beta": {
+              "2.0.0": {
+                "provider": "remote",
+                "loaded": true,
+                "consumers": [
+                  "remote"
+                ]
+              }
+            },
+            "delta": {
+              "1.5.0": {
+                "provider": "remote",
+                "loaded": false,
+                "consumers": []
+              }
+            }
+          },
+          "blue": {
+            "beta": {
+              "1.0.0": {
+                "provider": "host",
+                "loaded": true,
+                "consumers": [
+                  "host"
+                ]
+              }
+            }
+          },
+          "green": {
+            "gamma": {
+              "3.0.0": {
+                "provider": "host",
+                "loaded": true,
+                "consumers": [
+                  "host"
+                ]
+              }
+            }
+          }
+        },
+        "remote": {
+          "blue": {
+            "alpha": {
+              "1.0.0": {
+                "provider": "host",
+                "loaded": true,
+                "consumers": [
+                  "host"
+                ]
+              }
+            },
+            "beta": {
+              "2.0.0": {
+                "provider": "remote",
+                "loaded": true,
+                "consumers": [
+                  "remote"
+                ]
+              }
+            },
+            "delta": {
+              "1.5.0": {
+                "provider": "remote",
+                "loaded": false,
+                "consumers": []
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "singletons-are-per-scope",
+      "results": [
+        {
+          "value": "host/lib@1.0.0",
+          "warned": false,
+          "events": [
+            {
+              "kind": "share",
+              "host": "host",
+              "package": "lib",
+              "provider": "host",
+              "version": "1.0.0"
+            }
+          ]
+        },
+        {
+          "value": "host/lib@2.0.0",
+          "warned": false,
+          "events": [
+            {
+              "kind": "share",
+              "host": "host",
+              "package": "lib",
+              "provider": "host",
+              "version": "2.0.0"
+            }
+          ]
+        },
+        {
+          "value": null,
+          "warned": false,
+          "events": []
+        },
+        {
+          "value": "host/lib@1.0.0",
+          "warned": false,
+          "events": [
+            {
+              "kind": "share",
+              "host": "host",
+              "package": "lib",
+              "provider": "host",
+              "version": "1.0.0"
+            }
+          ]
+        }
+      ],
+      "scopes": {
+        "host": {
+          "blue": {
+            "lib": {
+              "1.0.0": {
+                "provider": "host",
+                "loaded": true,
+                "consumers": [
+                  "host"
+                ]
+              },
+              "3.0.0": {
+                "provider": "host",
+                "loaded": false,
+                "consumers": []
+              }
+            }
+          },
+          "green": {
+            "lib": {
+              "2.0.0": {
+                "provider": "host",
+                "loaded": true,
+                "consumers": [
+                  "host"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "alias-force-replacement",
+      "results": [
+        {
+          "value": "release1:./widget",
+          "warned": false,
+          "events": [
+            {
+              "kind": "remote",
+              "host": "host",
+              "id": "shop/widget",
+              "error": null,
+              "recovered": false
+            }
+          ]
+        },
+        {
+          "value": null,
+          "warned": true,
+          "events": []
+        },
+        {
+          "value": "release2:./widget",
+          "warned": false,
+          "events": [
+            {
+              "kind": "remote",
+              "host": "host",
+              "id": "shop/widget",
+              "error": null,
+              "recovered": false
+            }
+          ]
+        },
+        {
+          "value": "release2:./widget",
+          "warned": false,
+          "events": [
+            {
+              "kind": "remote",
+              "host": "host",
+              "id": "catalog/widget",
+              "error": null,
+              "recovered": false
+            }
+          ]
+        }
+      ],
+      "scopes": {
+        "host": {
+          "default": {}
+        },
+        "release1": {
+          "default": {}
+        },
+        "release2": {
+          "default": {}
+        }
+      }
+    },
+    {
+      "id": "getter-failure-cache-and-remote-recovery",
+      "results": [
+        {
+          "error": "provider unavailable",
+          "warned": false,
+          "events": [
+            {
+              "kind": "share_error",
+              "host": "host",
+              "package": "broken",
+              "error": "provider unavailable",
+              "recovered": false
+            }
+          ]
+        },
+        {
+          "error": "provider unavailable",
+          "warned": false,
+          "events": [
+            {
+              "kind": "share_error",
+              "host": "host",
+              "package": "broken",
+              "error": "provider unavailable",
+              "recovered": false
+            }
+          ]
+        },
+        {
+          "value": "host/healthy@2.0.0",
+          "warned": false,
+          "events": [
+            {
+              "kind": "share",
+              "host": "host",
+              "package": "healthy",
+              "provider": "host",
+              "version": "2.0.0"
+            }
+          ]
+        },
+        {
+          "value": "fallback",
+          "warned": false,
+          "events": [
+            {
+              "kind": "remote",
+              "host": "host",
+              "id": "remote/broken",
+              "error": "expose unavailable",
+              "recovered": true
+            }
+          ]
+        },
+        {
+          "value": "remote:./healthy",
+          "warned": false,
+          "events": [
+            {
+              "kind": "remote",
+              "host": "host",
+              "id": "remote/healthy",
+              "error": null,
+              "recovered": false
+            }
+          ]
+        }
+      ],
+      "scopes": {
+        "host": {
+          "default": {
+            "broken": {
+              "1.0.0": {
+                "provider": "host",
+                "loaded": false,
+                "consumers": []
+              }
+            },
+            "healthy": {
+              "2.0.0": {
+                "provider": "host",
+                "loaded": true,
+                "consumers": [
+                  "host"
+                ]
+              }
+            }
+          }
+        },
+        "remote": {
+          "default": {
+            "broken": {
+              "1.0.0": {
+                "provider": "host",
+                "loaded": false,
+                "consumers": []
+              }
+            },
+            "healthy": {
+              "2.0.0": {
+                "provider": "host",
+                "loaded": true,
+                "consumers": [
+                  "host"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "nested-initialization-cycle",
+      "results": [
+        {
+          "value": null,
+          "warned": false,
+          "events": []
+        },
+        {
+          "value": "child/beta@2.0.0",
+          "warned": false,
+          "events": [
+            {
+              "kind": "share",
+              "host": "host",
+              "package": "beta",
+              "provider": "host",
+              "version": "2.0.0"
+            }
+          ]
+        },
+        {
+          "value": "host/alpha@1.0.0",
+          "warned": false,
+          "events": [
+            {
+              "kind": "share",
+              "host": "child",
+              "package": "alpha",
+              "provider": "child",
+              "version": "1.0.0"
+            }
+          ]
+        },
+        {
+          "value": "child:./value",
+          "warned": false,
+          "events": [
+            {
+              "kind": "remote",
+              "host": "host",
+              "id": "child/value",
+              "error": null,
+              "recovered": false
+            }
+          ]
+        }
+      ],
+      "scopes": {
+        "host": {
+          "default": {
+            "alpha": {
+              "1.0.0": {
+                "provider": "child",
+                "loaded": true,
+                "consumers": [
+                  "child"
+                ]
+              }
+            },
+            "beta": {
+              "2.0.0": {
+                "provider": "host",
+                "loaded": true,
+                "consumers": [
+                  "host"
+                ]
+              }
+            }
+          }
+        },
+        "child": {
+          "default": {
+            "alpha": {
+              "1.0.0": {
+                "provider": "child",
+                "loaded": true,
+                "consumers": [
+                  "child"
+                ]
+              }
+            },
+            "beta": {
+              "2.0.0": {
+                "provider": "host",
+                "loaded": true,
+                "consumers": [
+                  "host"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "strict-singleton-mismatch-and-independent-package",
+      "results": [
+        {
+          "error": "Version 1.0.0 from host of shared singleton module lib does not satisfy the requirement of host which needs ^2)",
+          "warned": false,
+          "events": [
+            {
+              "kind": "share_error",
+              "host": "host",
+              "package": "lib",
+              "error": "Version 1.0.0 from host of shared singleton module lib does not satisfy the requirement of host which needs ^2)",
+              "recovered": false
+            }
+          ]
+        },
+        {
+          "value": "host/other@4.0.0",
+          "warned": false,
+          "events": [
+            {
+              "kind": "share",
+              "host": "host",
+              "package": "other",
+              "provider": "host",
+              "version": "4.0.0"
+            }
+          ]
+        },
+        {
+          "value": false,
+          "warned": false,
+          "events": [
+            {
+              "kind": "share_error",
+              "host": "host",
+              "package": "missing",
+              "error": null,
+              "recovered": true
+            }
+          ]
+        }
+      ],
+      "scopes": {
+        "host": {
+          "default": {
+            "lib": {
+              "1.0.0": {
+                "provider": "host",
+                "loaded": false,
+                "consumers": []
+              }
+            }
+          },
+          "isolated": {
+            "other": {
+              "4.0.0": {
+                "provider": "host",
+                "loaded": true,
+                "consumers": [
+                  "host"
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

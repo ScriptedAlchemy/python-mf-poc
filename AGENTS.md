@@ -29,7 +29,8 @@ python -m pytest -q
 python examples/storefront/run_demo.py
 ```
 
-The suite replays both recordings in `tools/oracle`. To inspect a mismatch,
+The suite replays the randomized recordings and focused lifecycle traces in
+`tools/oracle`. To inspect a mismatch,
 run `python tools/oracle/replay.py . tools/oracle/oracle.json --show 4`.
 The sparse recording covers share scopes populated after initialization.
 Sixteen `>=0.0.0` cases differ from the pinned JS version due to an upstream
@@ -42,6 +43,10 @@ To regenerate the fixtures, bundle `packages/runtime-core/src/index.ts` from
 From this repository, run `node tools/oracle/oracle.cjs 400 1000` and
 `node tools/oracle/oracle.cjs 400 2000 sparse` for the default and sparse JSON
 files respectively. Remove the temporary bundle afterward.
+For the focused recording, run
+`node tools/oracle/traces.cjs tools/oracle/runtime-core.cjs > tools/oracle/oracle-traces.json`
+before removing the bundle. The full result lengths, events and scopes must
+match; see `docs/runtime-operations.md` for the compatibility matrix.
 
 ## Releases
 

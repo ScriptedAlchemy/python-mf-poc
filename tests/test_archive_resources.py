@@ -7,16 +7,16 @@ import pytest
 
 from module_federation import Remote, create_instance
 from module_federation.build import _write_archive
-from module_federation.container import Manifest, OwnedModule
+from module_federation.container import Manifest, ManifestShared, OwnedModule
 from module_federation.container.scope import ContainerScope
 
 
-def artifact(tmp_path, version):
+def artifact(tmp_path, version, *, shared=False):
     path = tmp_path / version
     path.mkdir()
     info = f"resource_demo-{version}.dist-info"
     files = {
-        "widget.py": b"import pkg\nfrom importlib.metadata import version, entry_points\ndef metadata_version():\n    return version('resource-demo')\ndef extension():\n    return next(iter(entry_points(group='mf.test'))).load()()\n",
+        "widget.py": b"import pkg\nfrom importlib.metadata import version, entry_points\nfrom importlib.resources import files\ndef resource_from_consumer():\n    return files('pkg').joinpath('data/value.txt').read_text()\ndef metadata_version():\n    return version('resource-demo')\ndef extension():\n    return next(iter(entry_points(group='mf.test'))).load()()\n",
         "pkg/__init__.py": b"import importlib.resources as resources\nimport importlib.metadata as metadata\ndef read():\n    return resources.files('pkg').joinpath('data/value.txt').read_text(encoding='utf-8')\ndef version():\n    return metadata.version('Resource_Demo')\ndef plugin():\n    return read()\n",
         "pkg/data/value.txt": version.encode(),
         "pkg/data/binary.bin": b"\x00\xff",
@@ -27,7 +27,8 @@ def artifact(tmp_path, version):
     files[f"{info}/RECORD"] = "".join(f"{name},,\n" for name in [*files, f"{info}/RECORD"]).encode()
     archive = _write_archive(path, "resources", files)
     modules = {"widget": OwnedModule("widget", "widget.py", False), "pkg": OwnedModule("pkg", "pkg/__init__.py", True)}
-    manifest = Manifest("resources", "resources", version, "version-first", "default", {"./widget": "widget"}, [], [], archive, modules)
+    shares = [ManifestShared("pkg", version, "bundled", required_version=False)] if shared else []
+    manifest = Manifest("resources", "resources", version, "version-first", "default", {"./widget": "widget"}, shares, [], archive, modules)
     entry = path / "mf-manifest.json"
     entry.write_text(json.dumps(manifest.to_json()))
     return str(entry)
@@ -92,3 +93,12 @@ def test_scope_construction_does_not_acquire_a_lazy_resource_archive():
     assert scope.importlib.resources is not None
     assert scope.importlib.metadata is not None
     scope.dispose()
+
+
+def test_string_resource_anchors_follow_the_selected_shared_provider(tmp_path):
+    host = create_instance({"name": "host", "remotes": [Remote("left", artifact(tmp_path, "1.0", shared=True)),
+                                                          Remote("right", artifact(tmp_path, "2.0", shared=True))]})
+    host.preload_remote(["left", "right"])
+    widget = host.load_remote("left/widget")
+    assert widget.pkg.read() == "2.0"
+    assert widget.resource_from_consumer() == "2.0"

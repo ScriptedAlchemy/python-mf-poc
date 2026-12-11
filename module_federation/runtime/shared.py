@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from .errors import assert_, warn
 from .global_state import FEDERATION, federation_lock
-from .hooks import PluginSystem, SeriesHook, SyncHook, SyncWaterfallHook
+from .hooks import PluginSystem, SeriesHook, SyncHook, SyncWaterfallHook, call_sync, require_sync_callback
 from .share_utils import (
     acquiring_elsewhere,
     add_use_in,
@@ -194,7 +194,9 @@ class SharedHandler:
 
                 def acquire(target: Shared | None = target, published: list[Shared] = published) -> Any:
                     assert target is not None and target.get is not None
-                    acquired = target.get()
+                    acquired = call_sync(target.get, f"Shared provider {pkg_name!r} getter")
+                    if callable(acquired):
+                        require_sync_callback(acquired, f"Shared provider {pkg_name!r} factory")
                     with federation_lock:
                         target.lib = acquired
                         target.loaded = True
@@ -241,6 +243,8 @@ class SharedHandler:
                     if js_falsy(target.lib):
                         target.lib = factory
                     add_use_in(target, host_name, host._share_identity)
+            if callable(factory):
+                require_sync_callback(factory, f"Shared provider {pkg_name!r} factory")
             self._emit_after_load_share(pkg_name, resolved, target, load_context)
             return factory
         except Exception as exc:
