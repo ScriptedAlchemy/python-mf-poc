@@ -67,6 +67,13 @@ class ArchivedSources:
         self.location = location
         self.archive = archive
 
+    def read_bytes(self, member: str) -> bytes:
+        """Read an archive member without assuming it is Python source."""
+        return self.archive.read(member)
+
+    def names(self) -> tuple[str, ...]:
+        return tuple(self.archive.namelist())
+
     def read(self, member: str) -> tuple[str, str]:
         origin = f"{self.location}/{member}"
         try:
@@ -86,7 +93,9 @@ def load_sources(
     def read_manifest() -> Manifest:
         raw = _fetch(location, origin, remote_info, "manifest", context)
         try:
-            return Manifest.parse(json.loads(raw), location)
+            manifest = Manifest.parse(json.loads(raw), location)
+            manifest.check_environment()
+            return manifest
         except ValueError as exc:
             coded_error(RUNTIME_013, {"manifestUrl": location}, f"{type(exc).__name__}: {exc}")
 

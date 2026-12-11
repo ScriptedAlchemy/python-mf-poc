@@ -24,6 +24,7 @@ Repository = "https://github.com/module-federation/python"
 "Module Federation (JavaScript)" = "https://github.com/module-federation/core"
 
 [project.optional-dependencies]
+build = ["build>=1"]
 dev = ["pytest>=7", "mypy>=1.10"]
 example = ["fastapi>=0.110", "pydantic>=2", "httpx>=0.27", "uvicorn>=0.29"]
 ray = ["ray>=2.61,<3", "msgpack>=1,<2"]
