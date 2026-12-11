@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from ._loads import load_frame
 from .errors import RUNTIME_004, FederationError, assert_, coded_error, logger, warn
 from .global_state import FEDERATION, GLOBAL_LOADING, ScopedEntry, federation_lock, forget_entry_loading
 from .hooks import PluginSystem, SeriesHook, SyncWaterfallHook
@@ -108,6 +109,10 @@ class RemoteHandler:
                 self.id_to_remote_map[id.replace(alias, name, 1)] = {"name": name, "expose": expose}
 
     def load_remote(self, id: str, load_factory: bool = True, from_: CallFrom = "runtime") -> Any:
+        with load_frame(self.host, id):
+            return self._load_remote(id, load_factory, from_)
+
+    def _load_remote(self, id: str, load_factory: bool, from_: CallFrom) -> Any:
         host = self.host
         lifecycle = self.hooks.lifecycle
         with federation_lock:

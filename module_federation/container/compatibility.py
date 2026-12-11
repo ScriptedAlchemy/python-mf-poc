@@ -11,6 +11,7 @@ from ..config import _exact_pep440_key
 CAPABILITIES = frozenset({
     "python-source-v1", "private-imports", "share-scopes", "release-identity",
     "package-resources", "distribution-metadata",
+    "typed-contracts",
 })
 _CLAUSE = re.compile(r"(>=|<=|==|!=|~=|>|<)\s*(\d+(?:\.\d+){0,2})(\.\*)?")
 
