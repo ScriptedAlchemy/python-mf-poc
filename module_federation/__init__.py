@@ -36,6 +36,11 @@ _instance: ModuleFederation | None = None
 
 
 def create_instance(options: UserOptionsInput) -> ModuleFederation:
+    """Create an independent manifest-capable host; call its instance methods.
+
+    Use ``init`` to initialize the module-level helpers instead. The caller's
+    options record is not filled with generated IDs or built-in plugins.
+    """
     options = as_user_options(options)
     if options.id is None:
         options.id = f"{options.name}@{options.version or int(time.time() * 1000)}"
