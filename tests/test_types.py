@@ -82,7 +82,7 @@ def test_types_preserves_declarations_without_running_sources(tmp_path):
     tree = ast.parse(stub.read_text(encoding="utf-8"))
     assert ast.get_docstring(tree) == "Remote API."
     imported, exports, cls = tree.body[1:]
-    assert ast.unparse(imported) == "from typing import final"
+    assert ast.unparse(imported) == "from typing import final as final"
     assert ast.literal_eval(exports.value) == ["Document"]
     assert ast.get_docstring(cls) == "Stores a title."
     assert ast.unparse(cls.decorator_list[0]) == "final"
@@ -154,3 +154,81 @@ def test_type_aliases_and_generics_check_consumer_arguments(tmp_path, monkeypatc
     errors = [line for line in result.stdout.splitlines() if ": error:" in line]
     assert result.returncode == 1 and len(errors) == 1, result.stdout + result.stderr
     assert "consumer.py:3:" in errors[0] and '"int"' in errors[0] and '"str"' in errors[0]
+
+
+def test_types_preserve_public_imports_and_compatibility_fallbacks(tmp_path, monkeypatch):
+    pytest.importorskip("mypy")
+    provider = tmp_path / "provider"
+    (provider / "helpers").mkdir(parents=True)
+    (provider / "pyproject.toml").write_text(
+        '[tool.federation]\nname="catalog"\n[tool.federation.exposes]\n"./api"="api"\n'
+    )
+    (provider / "models.py").write_text(
+        'class Product:\n    def __init__(self, sku: str) -> None: self.sku = sku\n'
+    )
+    (provider / "helpers" / "pricing.py").write_text('def price(sku: str) -> int: return 1\n')
+    (provider / "api.py").write_text(
+        'from __future__ import annotations\n'
+        'from models import Product\n'
+        'from .models import Product as RelativeProduct\n'
+        'import models\n'
+        'import helpers.pricing\n'
+        'import pathlib\n'
+        'import xml.etree.ElementTree\n'
+        'from datetime import date\n'
+        'try:\n'
+        '    from typing import Self\n'
+        'except ImportError:\n'
+        '    from typing_extensions import Self\n'
+        'class Builder:\n'
+        '    def copy(self) -> Self: return self\n'
+        'raise RuntimeError("stub generation must not import remote sources")\n'
+    )
+    build_project(provider)
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.federation]\nname="shop"\n[tool.federation.remotes]\ncatalog="provider/dist/mf-manifest.json"\n'
+    )
+    assert main(["types", "--project", str(tmp_path)]) == 0
+    monkeypatch.setenv("MYPYPATH", str(tmp_path / ".federation/types"))
+    (tmp_path / "consumer.py").write_text(
+        'from catalog.api import Product, RelativeProduct, models, helpers, pathlib, xml, date, Builder\n'
+        'good: Product = models.Product("mug")\n'
+        'relative: RelativeProduct = good\n'
+        'cents: int = helpers.pricing.price("mug")\n'
+        'path: pathlib.Path = pathlib.Path("mug")\n'
+        'element: xml.etree.ElementTree.Element = xml.etree.ElementTree.Element("mug")\n'
+        'today: date = date.today()\n'
+        'builder: Builder = Builder().copy()\n'
+        'bad = Product(42)\n'
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "mypy", "--no-incremental", "--cache-dir", os.devnull, "consumer.py"],
+        cwd=tmp_path, capture_output=True, text=True,
+    )
+    errors = [line for line in result.stdout.splitlines() if ": error:" in line]
+    assert result.returncode == 1 and len(errors) == 1, result.stdout + result.stderr
+    assert "consumer.py:9:" in errors[0] and '"int"' in errors[0] and '"str"' in errors[0]
+
+
+def test_types_remain_valid_when_finally_contains_only_executable_code(tmp_path):
+    import ast
+
+    provider = tmp_path / "provider"
+    provider.mkdir()
+    (provider / "pyproject.toml").write_text(
+        '[tool.federation]\nname="catalog"\n[tool.federation.exposes]\n"./api"="api"\n'
+    )
+    (provider / "api.py").write_text(
+        'try:\n    from datetime import date\n'
+        'finally:\n    raise AssertionError("type generation must not execute sources")\n'
+    )
+    build_project(provider)
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.federation]\nname="shop"\n[tool.federation.remotes]\ncatalog="provider/dist/mf-manifest.json"\n'
+    )
+
+    assert main(["types", "--project", str(tmp_path)]) == 0
+    stubs = list((tmp_path / ".federation/types").rglob("*.pyi"))
+    assert stubs
+    for stub in stubs:
+        ast.parse(stub.read_text(encoding="utf-8"), filename=str(stub))
