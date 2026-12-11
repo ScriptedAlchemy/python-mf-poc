@@ -10,15 +10,20 @@ from __future__ import annotations
 
 import importlib
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from threading import Lock
 from types import ModuleType
 from typing import Any
 
 from .._locations import resolve_entry
 from ..config import installed_version, semver_from_pep440
 from ..runtime.core import ModuleFederation
-from ..runtime.errors import RUNTIME_012, coded_error
-from ..runtime.global_state import ScopedEntry, federation_lock, set_global_federation_instance
-from ..runtime.module import create_remote_entry_init_options
+from ..runtime.errors import RUNTIME_004, RUNTIME_012, coded_error
+from ..runtime.global_state import ScopedEntry, federation_lock, get_global_host_plugins, set_global_federation_instance
+from ..runtime.hooks import plugin_name
+from ..runtime.module import create_remote_entry_init_options, get_remote_info
+from ..runtime.remote import match_remote
 from ..runtime.share_utils import array_options
 from ..runtime.types import (
     DEFAULT_SCOPE,
@@ -37,10 +42,22 @@ from ..runtime.types import (
     UserOptions,
 )
 from .manifest import Manifest, ManifestShared, initialize_container_options
+from .artifacts import ArtifactCache, FetchPolicy
 from .scope import ContainerScope, is_initializing
-from .source import ArchivedSources, load_sources
+from .source import ArchivedSources, LazyArchivedSources, load_sources
 
 MANIFEST_PLUGIN_NAME = "python-manifest-loader"
+
+
+def _manifest_plugins(plugins: list[Any] | None = None) -> list[Any]:
+    """Add the built-in loader only when neither local nor global policy supplies one."""
+    configured = list(plugins or [])
+    if not any(
+        plugin_name(plugin) == MANIFEST_PLUGIN_NAME
+        for plugin in [*configured, *get_global_host_plugins()]
+    ):
+        configured.insert(0, manifest_plugin())
+    return configured
 
 
 def _share_scope_bindings(
@@ -95,13 +112,15 @@ class Container:
     def __init__(
         self,
         manifest: Manifest,
-        source: ArchivedSources,
+        source: ArchivedSources | LazyArchivedSources,
         location: str,
         *,
         _provided: list[tuple[ManifestShared, str]] | None = None,
+        _loader: ManifestLoader | None = None,
     ) -> None:
         self.manifest = manifest
         self.name = manifest.name
+        self.source = source
         self._consumes = {s.name: s for s in manifest.shared}
         self._consumed: dict[str, ModuleType] = {}
         self._init_tokens: dict[str, InitToken] = {}
@@ -124,9 +143,11 @@ class Container:
             ],
             shared=provided,
             share_strategy=manifest.share_strategy,  # type: ignore[arg-type]
-            plugins=[manifest_plugin()],
+            plugins=_manifest_plugins([_loader] if _loader is not None else None),
         )
-        self.instance = ModuleFederation(UserOptions(name=options.name, id=options.id))
+        # Register the selected loader before global plugins can claim its
+        # name. Shipped runtime plugins still need the scope created below.
+        self.instance = ModuleFederation(UserOptions(name=options.name, id=options.id, plugins=options.plugins))
         self.scope = ContainerScope(
             manifest.name,
             manifest.modules,
@@ -231,20 +252,46 @@ def load_container(
     return Container(manifest, source, location)
 
 
-def manifest_plugin() -> dict[str, Any]:
-    """The runtime plugin that loads ``type="manifest"`` remotes as Python containers."""
+class ManifestLoader(dict[str, Any]):
+    """A manifest plugin with an explicit transport and verified-byte cache.
 
-    def before_register_remote(args: dict[str, Any]) -> None:
+    Defaults preserve eager loading. ``lazy_archives`` registers descriptors
+    before acquiring code. ``prefetch`` acquires verified bytes concurrently
+    without initializing containers or changing share-selection order.
+    """
+
+    def __init__(
+        self,
+        *,
+        lazy_archives: bool = False,
+        artifact_cache: ArtifactCache | None = None,
+        timeout: float = 10.0,
+        max_parallel_fetches: int = 4,
+    ) -> None:
+        if not isinstance(lazy_archives, bool):
+            raise TypeError("lazy_archives must be a boolean")
+        if artifact_cache is not None and not isinstance(artifact_cache, ArtifactCache):
+            raise TypeError("artifact_cache must be an ArtifactCache")
+        self.lazy_archives = lazy_archives
+        self.policy = FetchPolicy(timeout, max_parallel_fetches, artifact_cache)
+        self._prefetch_lock = Lock()
+        super().__init__(name=MANIFEST_PLUGIN_NAME, before_register_remote=self._before_register_remote, load_entry=self._load_entry)
+
+    @staticmethod
+    def _before_register_remote(args: dict[str, Any]) -> None:
         remote: Remote = args["remote"]
         if not remote.type:
             remote.type = "manifest"
 
-    def load_entry(args: dict[str, Any]) -> ScopedEntry | None:
+    def _load_entry(self, args: dict[str, Any]) -> ScopedEntry | None:
         info: RemoteInfo = args["remote_info"]
         if info.type != "manifest" or not isinstance(info.entry, str):
             return None
         location = info.entry
-        manifest, source = load_sources(location, args["origin"], info, args.get("resource_context"))
+        manifest, source = load_sources(
+            location, args["origin"], info, args.get("resource_context"),
+            policy=self.policy, lazy=self.lazy_archives,
+        )
         provided = _provided_versions(manifest)
         shares = {share.name: share for share in manifest.shared}
         providers = [shares[name] for name in dict.fromkeys(share.name for share, _ in provided)]
@@ -256,6 +303,58 @@ def manifest_plugin() -> dict[str, Any]:
             _, _, bindings = _share_scope_bindings(manifest, options.share_scope_keys, providers)
             return _bound_scopes(bindings, share_scope, host_map)
 
-        return ScopedEntry(lambda: Container(manifest, source, location, _provided=provided), scopes)
+        return ScopedEntry(lambda: Container(manifest, source, location, _provided=provided, _loader=self), scopes)
 
-    return {"name": MANIFEST_PLUGIN_NAME, "before_register_remote": before_register_remote, "load_entry": load_entry}
+    def prefetch(self, host: ModuleFederation, names: Iterable[str] | None = None) -> dict[str, str]:
+        """Cache selected artifacts without running remote code or registering shares.
+
+        Returns the release IDs observed while fetching. Manifests are read
+        again by normal loading, so prefetch is not a release promotion. It
+        enables a default 64 MiB byte cache when none was supplied explicitly.
+        A failure is raised after all submitted acquisitions have completed.
+        """
+        requested = list(names) if names is not None else None
+        with federation_lock:
+            selected = list(host.options.remotes) if requested is None else [match_remote(host.options.remotes, name) for name in requested]
+            infos = [get_remote_info(remote) if remote is not None else None for remote in selected]
+        unique: dict[str, RemoteInfo] = {}
+        for index, info in enumerate(infos):
+            if info is None:
+                assert requested is not None
+                coded_error(RUNTIME_004, {"hostName": host.name, "requestId": requested[index]})
+            if info.type not in (None, "manifest") or not isinstance(info.entry, str):
+                raise ValueError(f"Artifact prefetch requires a manifest remote: {info.name!r}")
+            unique.setdefault(info.name, info)
+        with self._prefetch_lock:
+            if self.policy.cache is None:
+                self.policy.cache = ArtifactCache()
+
+        def acquire(info: RemoteInfo) -> tuple[str, str]:
+            manifest, source = load_sources(
+                info.entry, host, info,
+                {"initiator": "prefetch", "id": info.name, "resource_type": "remote_entry"},
+                policy=self.policy,
+            )
+            source.archive.close()
+            return info.name, manifest.release_id
+
+        if not unique:
+            return {}
+        with ThreadPoolExecutor(max_workers=min(len(unique), self.policy.max_parallel), thread_name_prefix="federation-prefetch") as pool:
+            futures = [pool.submit(copy_context().run, acquire, info) for info in unique.values()]
+            return dict(future.result() for future in futures)
+
+
+def manifest_plugin(
+    *,
+    lazy_archives: bool = False,
+    artifact_cache: ArtifactCache | None = None,
+    timeout: float = 10.0,
+    max_parallel_fetches: int = 4,
+) -> ManifestLoader:
+    """Load Python manifests; opt into lazy archives, caching, or fetch bounds."""
+
+    return ManifestLoader(
+        lazy_archives=lazy_archives, artifact_cache=artifact_cache,
+        timeout=timeout, max_parallel_fetches=max_parallel_fetches,
+    )

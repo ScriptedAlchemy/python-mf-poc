@@ -12,7 +12,8 @@ import time
 from importlib import metadata
 from typing import Any
 
-from .container import Container, load_container, manifest_plugin
+from .container import ArtifactCache, Container, ManifestLoader, load_container, manifest_plugin
+from .container.container import _manifest_plugins
 from .runtime.core import ModuleFederation
 from .runtime.errors import RUNTIME_009, FederationError, coded_error
 from .runtime.global_state import FEDERATION, register_global_plugins, set_global_federation_instance
@@ -44,7 +45,7 @@ def create_instance(options: UserOptionsInput) -> ModuleFederation:
     options = as_user_options(options)
     if options.id is None:
         options.id = f"{options.name}@{options.version or int(time.time() * 1000)}"
-    options.plugins = [manifest_plugin(), *(options.plugins or [])]
+    options.plugins = _manifest_plugins(options.plugins)
     instance = ModuleFederation(options)
     set_global_federation_instance(instance)
     return instance
@@ -123,10 +124,12 @@ def register_shared(shared: dict[str, Any]) -> None:
 
 
 __all__ = [
+    "ArtifactCache",
     "Container",
     "FederationError",
     "FederationRuntimePlugin",
     "LoadShareExtraOptions",
+    "ManifestLoader",
     "ModuleFederation",
     "PreloadRemoteArgs",
     "Remote",
