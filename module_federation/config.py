@@ -36,7 +36,11 @@ _PEP440 = re.compile(
 _PRE = {"a": "a", "alpha": "a", "b": "b", "beta": "b", "c": "rc", "rc": "rc", "pre": "rc", "preview": "rc"}
 
 
-FEDERATION_FIELDS = {"name", "version", "shareStrategy", "shareScope", "exposes", "remotes", "shared", "exclude", "runtimePlugins"}
+FEDERATION_FIELDS = {
+    "name", "version", "shareStrategy", "shareScope", "exposes", "remotes", "shared", "exclude", "runtimePlugins",
+    "sourceRoots", "packages", "include", "wheels", "buildBackend", "bundleDependencies", "constraints", "compression",
+    "manifestVersion", "requiresPython", "requiredCapabilities", "installedRequirements",
+}
 REMOTE_FIELDS = {"entry", "alias", "shareScope"}
 SHARE_CONFIG_FIELDS = {"singleton", "requiredVersion", "strictVersion", "eager"}
 SHARED_FIELDS = SHARE_CONFIG_FIELDS | {"import", "version", "distribution", "shareScope"}
@@ -207,6 +211,22 @@ class FederationConfig:
     shared: dict[str, SharedSpec] = field(default_factory=dict)
     exclude: list[str] = field(default_factory=list)
     runtime_plugins: list[PluginReference] = field(default_factory=list)
+    source_roots: list[str] | None = None
+    packages: dict[str, str] = field(default_factory=dict)
+    include: list[str] = field(default_factory=list)
+    wheels: list[str] = field(default_factory=list)
+    build_backend: bool = False
+    bundle_dependencies: bool = False
+    constraints: list[str] = field(default_factory=list)
+    compression: Literal["stored", "deflated"] = "stored"
+    manifest_version: int = 0
+    requires_python: str | None = None
+    required_capabilities: list[str] = field(default_factory=list)
+    installed_requirements: dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.source_roots is None:
+            self.source_roots = [] if self.packages or self.wheels or self.build_backend else ["."]
 
     def configured_remotes(self, overrides: dict[str, str] | None = None) -> list[Remote]:
         configured = {
@@ -303,7 +323,7 @@ def parse_table(table: dict[str, Any], root: Path) -> FederationConfig:
     if not isinstance(table, dict):
         raise ValueError("[tool.federation] must be a table")
     reject_unknown_fields(table, FEDERATION_FIELDS, "[tool.federation]")
-    for section in ("remotes", "exposes", "shared"):
+    for section in ("remotes", "exposes", "shared", "packages", "installedRequirements"):
         if section in table and not isinstance(table[section], dict):
             raise ValueError(f"[tool.federation.{section}] must be a table")
     _check_share_scope(table, "[tool.federation]")
@@ -311,6 +331,31 @@ def parse_table(table: dict[str, Any], root: Path) -> FederationConfig:
         raise ValueError("[tool.federation].shareStrategy must be version-first or loaded-first")
     if "exclude" in table and not (isinstance(table["exclude"], list) and all(isinstance(p, str) for p in table["exclude"])):
         raise ValueError("[tool.federation].exclude must be a list of patterns")
+    for key in ("sourceRoots", "include", "wheels", "constraints", "requiredCapabilities"):
+        if key in table and not (
+            isinstance(table[key], list) and all(isinstance(value, str) and value.strip() for value in table[key])
+        ):
+            raise ValueError(f"[tool.federation].{key} must be a list of non-empty strings")
+    for key in ("buildBackend", "bundleDependencies"):
+        if key in table and not isinstance(table[key], bool):
+            raise ValueError(f"[tool.federation].{key} must be a boolean")
+    if table.get("compression", "stored") not in ("stored", "deflated"):
+        raise ValueError('[tool.federation].compression must be "stored" or "deflated"')
+    if type(table.get("manifestVersion", 0)) is not int or table.get("manifestVersion", 0) not in (0, 1):
+        raise ValueError("[tool.federation].manifestVersion must be 0 or 1")
+    if "requiresPython" in table:
+        _nonempty_string(table["requiresPython"], "[tool.federation].requiresPython")
+    for name, directory in table.get("packages", {}).items():
+        if not isinstance(name, str) or not all(part.isidentifier() for part in name.split(".")):
+            raise ValueError(f"[tool.federation.packages] has invalid import name {name!r}")
+        _nonempty_string(directory, f"[tool.federation.packages].{name}")
+    for name, requirement in table.get("installedRequirements", {}).items():
+        _nonempty_string(name, "[tool.federation.installedRequirements] distribution")
+        _nonempty_string(requirement, f"[tool.federation.installedRequirements].{name}")
+        if requirement != "*" and _exact_pep440_key(requirement) is None:
+            raise ValueError(f"installedRequirements.{name} must be an exact PEP 440 version or '*'")
+    if table.get("constraints") and not table.get("bundleDependencies", False):
+        raise ValueError("[tool.federation].constraints requires bundleDependencies = true")
     if not table.get("name"):
         raise ValueError("[tool.federation] requires name")
     name = _nonempty_string(table["name"], "[tool.federation].name")
@@ -332,6 +377,18 @@ def parse_table(table: dict[str, Any], root: Path) -> FederationConfig:
         shared={str(k): _parse_shared(str(k), v) for k, v in (table.get("shared") or {}).items()},
         exclude=list(table.get("exclude") or []),
         runtime_plugins=parse_runtime_plugins(table.get("runtimePlugins", []), "[tool.federation].runtimePlugins"),
+        source_roots=list(table["sourceRoots"]) if "sourceRoots" in table else None,
+        packages=dict(table.get("packages", {})),
+        include=list(table.get("include", [])),
+        wheels=list(table.get("wheels", [])),
+        build_backend=table.get("buildBackend", False),
+        bundle_dependencies=table.get("bundleDependencies", False),
+        constraints=list(table.get("constraints", [])),
+        compression=table.get("compression", "stored"),
+        manifest_version=table.get("manifestVersion", 0),
+        requires_python=table.get("requiresPython"),
+        required_capabilities=list(table.get("requiredCapabilities", [])),
+        installed_requirements=dict(table.get("installedRequirements", {})),
     )
 
 

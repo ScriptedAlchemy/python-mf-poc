@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import errno
-import fnmatch
 import importlib.metadata
 import importlib.util
 import json
@@ -22,64 +21,22 @@ from io import BytesIO
 from pathlib import Path
 from typing import BinaryIO
 from urllib.parse import quote
-from zipfile import ZIP_STORED, ZipFile, ZipInfo
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 
 from . import FederationError, __version__
+from ._build_inputs import InputError, discover_modules, project_sources
+from ._build_packages import package_inputs
+from ._packaging import distribution_files, distribution_identities
 from .config import FederationConfig, SharedSpec, _exact_pep440_key, installed_version, load_config, semver_from_pep440
-from .container.manifest import Manifest, ManifestRemote, ManifestShared, OwnedModule, SourceArchive, is_relative_file
+from .container.manifest import Manifest, ManifestRemote, ManifestShared, OwnedModule, SourceArchive
 
-SKIP_DIRS = {"dist", "build", "__pycache__", "node_modules", "tests"}
 BUILD_INFO_MODULE = "__federation__"
-SKIP_FILES = {"setup.py", "conftest.py"}
-NATIVE_SUFFIXES = {".so", ".pyd", ".dylib", ".dll"}
 
 logger = logging.getLogger(__name__)
 
 
 class BuildError(Exception):
     pass
-
-
-def _is_venv(path: Path) -> bool:
-    return (path / "pyvenv.cfg").is_file()
-
-
-def discover_modules(root: Path, exclude: list[str], out: Path | None = None) -> dict[str, OwnedModule]:
-    """Every importable Python module under the project root."""
-    modules: dict[str, OwnedModule] = {}
-
-    def excluded(path: Path) -> bool:
-        rel = path.relative_to(root).as_posix()
-        return path.name.startswith(".") or any(fnmatch.fnmatch(rel, pattern) for pattern in exclude)
-
-    def is_module(path: Path, package: tuple[str, ...]) -> bool:
-        return (
-            path.suffix == ".py" and path.stem.isidentifier() and path.name != "__init__.py"
-            and (bool(package) or path.name not in SKIP_FILES) and path.is_file() and not excluded(path)
-        )
-
-    def walk(directory: Path, package: tuple[str, ...]) -> None:
-        for path in sorted(directory.iterdir()):
-            if excluded(path):
-                continue
-            rel = path.relative_to(root).as_posix()
-            if path.is_dir():
-                if path == out or path.name in SKIP_DIRS or not path.name.isidentifier() or path.is_symlink() or _is_venv(path):
-                    continue
-                child = (*package, path.name)
-                dotted = ".".join(child)
-                initializer = path / "__init__.py"
-                if initializer.is_file() and not excluded(initializer):
-                    modules[dotted] = OwnedModule(dotted, f"{rel}/__init__.py", True)
-                elif is_module(path.with_suffix(".py"), package):
-                    continue
-                walk(path, child)
-            elif is_module(path, package):
-                dotted = ".".join((*package, path.stem))
-                modules.setdefault(dotted, OwnedModule(dotted, rel, False))
-
-    walk(root, ())
-    return modules
 
 
 def _canonical(name: str) -> str:
@@ -140,21 +97,10 @@ def vendor(spec: SharedSpec, cache: Path) -> list[tuple[Path | bytes, str]]:
     dist = _find_distribution(spec.distribution_name, spec.version)
     if dist is None:
         dist = _cached_distribution(spec, cache)
-    files = []
-    for entry in dist.files or []:
-        parts = entry.parts
-        if parts[0].endswith((".dist-info", ".egg-info")) or parts[0] in ("..", "bin") or "__pycache__" in parts:
-            continue
-        if entry.suffix in NATIVE_SUFFIXES:
-            raise BuildError(
-                f"{spec.distribution_name} contains a compiled extension ({entry}); a C-extension library "
-                'cannot be bundled. Share it as import = "installed" with singleton = true.'
-            )
-        if not is_relative_file(entry.as_posix()):
-            raise BuildError(f"Invalid bundled file {entry!s}")
-        source = dist.locate_file(entry)
-        files.append((source if isinstance(source, Path) else entry.read_binary(), entry.as_posix()))
-    return files
+    try:
+        return [(source, relative) for relative, source in distribution_files(dist).files.items()]
+    except InputError as exc:
+        raise BuildError(str(exc)) from exc
 
 
 def _vendored_modules(files: list[tuple[Path | bytes, str]]) -> Iterator[OwnedModule]:
@@ -311,12 +257,45 @@ def build(config: FederationConfig, out: Path | None = None, remotes: dict[str, 
 
 def _write_build(config: FederationConfig, stage: Path, dist: Path, remotes: dict[str, str] | None) -> SourceArchive:
     root = config.root
-    modules = discover_modules(root, config.exclude, dist)
-    sources: dict[str, Path | bytes] = {
-        module.file: root / module.file for module in modules.values() if module.file is not None
-    }
+    if config.manifest_version == 0 and (
+        config.requires_python or config.required_capabilities or config.installed_requirements
+    ):
+        raise BuildError("Compatibility requirements need manifestVersion = 1")
+    try:
+        modules, sources = project_sources(config, dist)
+        packages = package_inputs(config, _publication_lock)
+    except InputError as exc:
+        raise BuildError(str(exc)) from exc
     source_owners: dict[str, tuple[str, tuple[object, ...] | None]] = {}
     vendored_files: dict[tuple[str, tuple[object, ...] | None], list[tuple[Path | bytes, str]]] = {}
+    distribution_owners: dict[str, tuple[object, ...] | None] = {}
+
+    def add_distribution(name: str, version: str, files: list[tuple[Path | bytes, str]]) -> set[str]:
+        owner = (_canonical(name), _exact_pep440_key(version))
+        previous_version = distribution_owners.setdefault(owner[0], owner[1])
+        if previous_version != owner[1]:
+            raise BuildError(f"Conflicting versions of distribution {name!r}; one archive cannot contain both")
+        for source, rel in files:
+            if rel in sources and (source_owners.get(rel) != owner or sources[rel] != source):
+                previous = source_owners.get(rel)
+                provider = previous[0] if previous else "the project"
+                raise BuildError(f"Conflicting archive path {rel!r}: {provider} and {name}=={version}")
+            sources[rel] = source
+            source_owners[rel] = owner
+        provided = set()
+        for module in _vendored_modules(files):
+            previous_module = modules.setdefault(module.name, module)
+            if previous_module != module:
+                raise BuildError(f"Conflicting module {module.name!r}: {previous_module.file!r} and {module.file!r}")
+            provided.add(module.name)
+        vendored_files[owner] = files
+        return provided
+
+    for package_input in packages:
+        add_distribution(
+            package_input.name, package_input.version,
+            [(source, relative) for relative, source in package_input.files.items()],
+        )
 
     shared: list[ManifestShared] = []
     for spec in config.shared.values():
@@ -324,25 +303,10 @@ def _write_build(config: FederationConfig, stage: Path, dist: Path, remotes: dic
             owner = (_canonical(spec.distribution_name), _exact_pep440_key(spec.version or ""))
             files = vendored_files.get(owner)
             if files is None:
+                if config.bundle_dependencies:
+                    raise BuildError(f"Dependency resolution did not provide {spec.distribution_name}=={spec.version}")
                 files = vendor(spec, root / ".federation" / "vendor")
-                vendored_files[owner] = files
-            for source, rel in files:
-                if rel in sources and (source_owners.get(rel) != owner or sources[rel] != source):
-                    previous = source_owners.get(rel)
-                    provider = previous[0] if previous else "the project"
-                    raise BuildError(
-                        f"Conflicting archive path {rel!r}: {provider} and {spec.distribution_name}=={spec.version}"
-                    )
-                sources[rel] = source
-                source_owners[rel] = owner
-            provided = set()
-            for module in _vendored_modules(files):
-                previous_module = modules.setdefault(module.name, module)
-                if previous_module != module:
-                    raise BuildError(
-                        f"Conflicting module {module.name!r}: {previous_module.file!r} and {module.file!r}"
-                    )
-                provided.add(module.name)
+            provided = add_distribution(spec.distribution_name, spec.version or "", files)
             if spec.name not in provided and not any(name.startswith(f"{spec.name}.") for name in provided):
                 raise BuildError(f"{spec.distribution_name}=={spec.version} does not provide the module {spec.name!r}")
             version = semver_from_pep440(spec.version)  # type: ignore[arg-type]
@@ -388,6 +352,13 @@ def _write_build(config: FederationConfig, stage: Path, dist: Path, remotes: dic
             if parent in sources:
                 raise BuildError(f"Conflicting archive paths {parent!r} and {rel!r}")
             parent = parent.rpartition("/")[0]
+    try:
+        records = distribution_identities(sources) if config.manifest_version else []
+    except InputError as exc:
+        raise BuildError(str(exc)) from exc
+    python_constraints = [config.requires_python] if config.requires_python else []
+    python_constraints.extend(record["requiresPython"] for record in records if "requiresPython" in record)
+    requires_python = ",".join(dict.fromkeys(python_constraints)) or None
     manifest = Manifest(
         id=config.name,
         name=config.name,
@@ -400,9 +371,14 @@ def _write_build(config: FederationConfig, stage: Path, dist: Path, remotes: dic
             ManifestRemote(name=r.name, entry=r.entry, alias=r.alias, share_scope=r.share_scope)
             for r in config.configured_remotes(remotes)
         ],
-        archive=_write_archive(stage, config.name, sources),
+        archive=_write_archive(stage, config.name, sources, compression=config.compression),
         modules=modules,
         runtime_plugins=config.runtime_plugins,
+        schema_version=config.manifest_version,
+        requires_python=requires_python,
+        required_capabilities=tuple(config.required_capabilities),
+        installed_requirements=dict(config.installed_requirements),
+        distributions={record["name"]: record["version"] for record in records},
     )
     try:
         manifest.validate()
@@ -414,14 +390,19 @@ def _write_build(config: FederationConfig, stage: Path, dist: Path, remotes: dic
     return manifest.archive
 
 
-def _write_archive(directory: Path, name: str, files: dict[str, Path | bytes]) -> SourceArchive:
+def _write_archive(
+    directory: Path, name: str, files: dict[str, Path | bytes], *, compression: str = "stored"
+) -> SourceArchive:
+    if compression not in ("stored", "deflated"):
+        raise BuildError(f"Unknown archive compression {compression!r}; expected 'stored' or 'deflated'")
+    compression_type = ZIP_DEFLATED if compression == "deflated" else ZIP_STORED
     buffer = BytesIO()
     with ZipFile(buffer, "w") as archive:
         for path, source in sorted(files.items()):
             info = ZipInfo(path, date_time=(1980, 1, 1, 0, 0, 0))
             info.create_system = 3
             info.external_attr = 0o100644 << 16
-            archive.writestr(info, source.read_bytes() if isinstance(source, Path) else source, compress_type=ZIP_STORED)
+            archive.writestr(info, source.read_bytes() if isinstance(source, Path) else source, compress_type=compression_type, compresslevel=9)
     data = buffer.getbuffer()
     digest = sha256(data).hexdigest()
     stem = quote(name, safe="@")
