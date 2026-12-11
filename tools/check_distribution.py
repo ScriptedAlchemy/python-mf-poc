@@ -44,20 +44,33 @@ def check_wheel(wheel: Path, root: Path, env: dict[str, str], check_types: bool)
     write(root / "remote" / "pyproject.toml", '''[tool.federation]
 name = "catalog"
 version = "1.0.0"
+sourceRoots = ["src"]
+include = ["catalog_api/data/*"]
+manifestVersion = 1
+requiredCapabilities = ["package-resources"]
 [tool.federation.exposes]
-"./pricing" = "pricing"
+"./pricing" = "catalog_api.pricing"
 ''')
-    write(root / "remote" / "pricing.py", "def total_cents(quantity: int) -> int:\n    return 1200 * quantity\n")
+    write(root / "remote" / "src" / "catalog_api" / "__init__.py", "")
+    write(root / "remote" / "src" / "catalog_api" / "data" / "unit.txt", "1200\n")
+    write(root / "remote" / "src" / "catalog_api" / "pricing.py", '''from importlib import resources
+
+def total_cents(quantity: int) -> int:
+    unit = int(resources.files("catalog_api").joinpath("data/unit.txt").read_text(encoding="utf-8"))
+    return unit * quantity
+''')
+    write(root / "remote" / "src" / "catalog_api" / "pricing.pyi", "def total_cents(quantity: int) -> int: ...\n")
     write(root / "pyproject.toml", '''[tool.federation]
 name = "shop"
 [tool.federation.remotes]
 catalog = "remote/dist/mf-manifest.json"
 ''')
     run(federation, "build", "--project", "remote")
-    run(python, "-I", "-m", "module_federation", "types", "--project", ".")
+    run(python, "-I", "-m", "module_federation", "types", "--project", ".", "--facade", "federation_remotes")
     write(root / "consumer.py", '''from typing import TYPE_CHECKING
 from module_federation import create_instance
 from module_federation.config import load_config
+from federation_remotes import bind
 
 host = create_instance(load_config(".").user_options())
 if TYPE_CHECKING:
@@ -66,8 +79,11 @@ else:
     pricing = host.load_remote("catalog/pricing")
 
 assert pricing.total_cents(3) == 3600
+assert bind(host).load_catalog_pricing().total_cents(3) == 3600
 ''')
-    run(python, "-I", "consumer.py")
+    # This consumer imports its generated project package. The clean temporary
+    # environment has only the installed wheel and these project files.
+    run(python, "consumer.py")
 
     if check_types:
         write(root / "mypy.ini", "[mypy]\nmypy_path = .federation/types\n")
@@ -77,10 +93,10 @@ assert pricing.total_cents(3) == 3600
             "--no-pretty", "--show-error-codes",
         ]
         run(*command, "consumer.py")
-        write(root / "invalid.py", '''from module_federation import Remote
-from catalog import pricing
+        write(root / "invalid.py", '''from module_federation import Remote, create_instance
+from federation_remotes import bind
 Remote(42, "remote/dist/mf-manifest.json")
-pricing.total_cents("3")
+bind(create_instance({"name": "typing"})).load_catalog_pricing().total_cents("3")
 ''')
         result = subprocess.run([*command, "invalid.py"], cwd=root, env=env, capture_output=True, text=True)
         errors = [line for line in result.stdout.splitlines() if ": error:" in line]

@@ -27,12 +27,14 @@ macOS and Windows; run the relevant hosted jobs when changing import locking.
 | `module_federation/runtime/` | Module Federation lifecycle hooks, remote registration, sharing and semver behavior. This layer imports only itself and the standard library. |
 | `module_federation/container/` | Manifest/archive loading, private Python import scopes and container lifetime. |
 | `module_federation/config.py` | TOML configuration and installed-package conveniences for Python hosts. |
-| `module_federation/build.py` | Reproducible source archives, bundled dependencies and atomic publication. |
-| `module_federation/cli.py`, `server.py`, `stubs.py` | Build/serve/type-generation commands and their developer-facing output. |
+| `module_federation/build.py`, `_build_inputs.py`, `_build_packages.py`, `_packaging.py` | Reproducible source archives, layouts, wheel/backend inputs, pip resolution, and atomic publication. |
+| `module_federation/cli.py`, `server.py`, `stubs.py`, `development.py` | Build/serve/type-generation commands, development watchers, and developer-facing output. |
+| `module_federation/contracts.py`, `_facades.py` | Release checks and generated typed host bindings. |
+| `module_federation/operations.py`, `inspection.py` | Lease-based release management, read-only state, provider explanations, and observed traces. |
 | `module_federation/plugins/` | Optional retry, observability and import-policy plugins. |
 | `tests/` | Behavioral regression tests, including shared-state cleanup in `conftest.py`. |
 | `tools/oracle/` | Recorded JavaScript behavior and the Python differential replayer. |
-| `examples/storefront/`, `examples/ray/` | End-to-end examples for application and distributed worker rollouts. |
+| `examples/rollout/`, `examples/storefront/`, `examples/ray/` | End-to-end examples for lease-based, application, and distributed worker rollouts. |
 
 The low-level `ModuleFederation` class accepts custom entry plugins.
 `create_instance` installs the Python manifest plugin for application code.
@@ -62,8 +64,14 @@ python -m pytest -q tests/test_config.py tests/test_build.py tests/test_types.py
 python -m pytest -q tests/test_share.py tests/test_sharing_concurrency.py tests/test_oracle.py
 ```
 
-The full suite replays both recorded JavaScript oracles. These are fixtures;
+The full suite replays the randomized JavaScript oracles and focused multi-package,
+multi-scope lifecycle traces. These are fixtures;
 Node is needed only to regenerate them, not for a normal test run.
+
+Run `python examples/rollout/run_demo.py` for the standard-library-only staged
+rollout, and `python tools/benchmark_artifacts.py` to compare cold and warm
+artifact acquisition. Benchmark timings are workload-specific; retain the
+reported interpreter, remote count, payload size, latency, and sample count.
 
 The Ray example needs additional packages and two live Ray nodes with CPUs
 available. Its script starts the local nodes for the default invocation:
@@ -87,8 +95,9 @@ python tools/check_distribution.py dist/check --check-types --check-sdist
 
 `build` creates an sdist and builds the wheel from that sdist. The smoke check
 installs the wheel into a temporary virtual environment with no dependencies,
-builds and loads a remote, generates its types, and checks valid and invalid
-consumers with mypy. It also checks the installed version and `py.typed` marker.
+builds and loads a source-root remote with package resources, generates its
+release-bound typed facade, and checks valid and invalid consumers with mypy.
+It also checks the installed version and `py.typed` marker.
 The sdist check runs its packaged test suite from an extracted directory, so
 missing test helpers, oracle recordings or example fixtures cannot fall back
 to the checkout. The script removes only the temporary directories it creates.

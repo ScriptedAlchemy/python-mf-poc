@@ -73,10 +73,12 @@ below combines federation with a separate execution system for that purpose.
 For an async application, use `await host.aload_remote("catalog/pricing")`
 or `await host.aload_share("pydantic")`. These run the synchronous loading
 operation through `asyncio.to_thread`. Plugin hooks remain synchronous and
-execute in that worker thread; `async def` hook callbacks are not awaited.
+execute in that worker thread; async hook callbacks and awaitable callback
+results fail with an explicit diagnostic. Exposed async functions are supported:
+load the module, then await its function normally.
 Cancelling the awaiting task does not stop an already running load.
 
-## Hot module replacement (HMR)
+## Replace a running remote
 
 A running host can switch to a rebuilt remote without restarting Python. When
 your deployment controller signals a release, register the manifest with
@@ -97,12 +99,17 @@ assert pricing.total_cents(3) == 3000
 Replacement is explicit. Your application owns update detection and state
 handoff. Existing Python references still point to the old objects, and a
 retired container can lose access to its private imports. For in-flight
-requests, the storefront stages the candidate under a separate registration
-and drains the previous release before removing it.
+requests, use the reusable [`ReleaseManager`](docs/runtime-operations.md) to
+prepare and validate a candidate, promote it for new requests, and drain leases
+on the previous release before removing its import scope. The storefront also
+demonstrates application-owned router validation and durable state handoff.
 
-Each live container keeps its verified archive in memory for later imports.
+By default, each live container keeps its verified archive in memory for later imports.
 If a rebuild removes the archive between the host's two requests, the host
 reads the manifest again and tries the replacement archive once if it changed.
+The optional [deferred loader](docs/artifact-loading.md) discovers metadata
+without fetching unused code. Deferred code stays pinned to its original
+descriptor, so its deployment must keep that artifact available until acquired.
 
 ## Share a dependency
 
@@ -119,10 +126,43 @@ Singletons are scoped to a share scope. Native extensions must be installed in
 the process. Use `import = "bundled"` with an exact version for a private
 pure-Python distribution. The builder puts its files in the remote archive.
 Consumers can load it without a local installation. Declare each pure-Python
-transitive dependency you want to bundle as well.
+transitive dependency explicitly, or enable `bundleDependencies = true` with
+pip-compatible constraints to resolve the closure during the build.
 
-Bundled modules read source from the archive, so code
-that needs a real file beside `__file__` requires an installed package.
+Bundled modules support `importlib.resources` for package data and scoped
+`importlib.metadata` for exact versions and entry points. Use
+`importlib.resources.as_file()` when a library needs a temporary filesystem
+path. Code that assumes a real installation beside `__file__`, native extensions,
+and environment-wide installation hooks still require an installed package.
+
+## Package an existing Python project
+
+Conventional layouts and packaging backends can supply the remote's files:
+
+```toml
+[tool.federation]
+name = "catalog"
+sourceRoots = ["src"]
+include = ["catalog/data/*.json"]
+manifestVersion = 1
+requiresPython = ">=3.11,<4"
+
+[tool.federation.exposes]
+"./pricing" = "catalog.pricing"
+```
+
+This maps `src/catalog/pricing.py` to the container's `catalog.pricing` module.
+Producer `.pyi` declarations and `py.typed` markers are included automatically.
+Use `packages` for an explicit import-name-to-directory mapping, `wheels` for
+existing portable wheels, or `buildBackend = true` to use the project's existing
+Python build backend through the optional `module-federation[build]` extra.
+
+[The packaging guide](docs/package-compatibility.md) covers resources, wheel
+metadata, optional pip dependency resolution, constraints, and compression.
+[Versioned artifact contracts](docs/artifact-contracts.md) add exact installed
+prerequisites and runtime capabilities while retaining complete PEP 440
+distribution identities. Shared dependency negotiation retains its existing
+Module Federation semver behavior.
 
 ## Configure a consumer and generate types
 
@@ -177,6 +217,62 @@ Inside a federated remote that declares `catalog` in its own configuration,
 `from catalog import pricing` is resolved by that container's import scope.
 Refresh the generated types when the deployed remote API changes. The runtime's
 own inline type annotations are included in its installed package.
+
+For an importable host facade with typed load methods and a release check:
+
+```sh
+federation types --project . --facade federation_remotes
+```
+
+```python
+from federation_remotes import bind
+
+remotes = bind(host)
+pricing = remotes.load_catalog_pricing()
+assert pricing.total_cents(3) == 3600
+```
+
+Keep the same type-checker search path for `.federation/types`. The facade checks
+the selected release against the generated contract before executing its expose.
+It uses producer-authored declarations when available and preserves ordinary
+runtime module identity. Regenerate types for a new release, or provide an
+explicit application validator that accepts a compatible contract.
+
+For a local provider/consumer development loop:
+
+```sh
+federation dev --project ../catalog --consumer . --facade federation_remotes --port 8001
+```
+
+`dev` rebuilds the provider and refreshes consumer types after its published
+release changes. `federation types --watch` watches local manifests; HTTP polling
+requires an explicit `--poll-remote SECONDS`. The [development guide](docs/development.md)
+explains generated ownership, authoritative types, watch behavior, and inspection
+commands.
+
+## Inspect and operate live releases
+
+Use `module_federation.inspection.snapshot(host)` for registered remotes,
+releases, and share scopes, and `explain_share(host, "pydantic")` for a preview
+of default provider selection. `RuntimeTrace` records actual load outcomes,
+including custom resolver decisions. Inspection itself does not discover
+unloaded remotes or execute share resolvers.
+
+The CLI provides `federation inspect` and `federation explain pydantic` for a
+configured host; `--load` explicitly initializes its remote entries first.
+See the [runtime operations guide](docs/runtime-operations.md) for lease-based
+rollouts, cleanup, async adapters, trace provenance, and the JavaScript
+compatibility matrix. A framework-neutral overlapping-request rollout is runnable:
+
+```sh
+python examples/rollout/run_demo.py
+```
+
+The runtime follows JavaScript Module Federation's container, expose-factory,
+share-scope, and lifecycle-hook model. Python-specific import scopes, packaging
+metadata, and interpreter prerequisites adapt that model to Python. Native
+extension installations remain process-wide, and application state migration
+remains application-owned.
 
 ## Run the storefront
 

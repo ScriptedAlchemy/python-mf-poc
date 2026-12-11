@@ -44,7 +44,7 @@ ResourceType = Literal["remote_entry", "manifest", "archive"]
 
 
 class ResourceContext(TypedDict):
-    initiator: NotRequired[Literal["load_remote", "preload_remote", "load_share"]]
+    initiator: NotRequired[Literal["load_remote", "preload_remote", "load_share", "prefetch"]]
     id: NotRequired[str]
     resource_type: ResourceType
     url: str
