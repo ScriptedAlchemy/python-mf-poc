@@ -65,6 +65,17 @@ assert pricing.total_cents(3) == 3600
 
 A manifest can also be a local path or file URI.
 
+The HTTP server distributes Python source. Once loaded, `total_cents` executes
+inside the host process; function calls do not travel back to the server.
+Module Federation does not schedule work on other machines. The Ray example
+below combines federation with a separate execution system for that purpose.
+
+For an async application, use `await host.aload_remote("catalog/pricing")`
+or `await host.aload_share("pydantic")`. These run the synchronous loading
+operation through `asyncio.to_thread`. Plugin hooks remain synchronous and
+execute in that worker thread; `async def` hook callbacks are not awaited.
+Cancelling the awaiting task does not stop an already running load.
+
 ## Hot module replacement (HMR)
 
 A running host can switch to a rebuilt remote without restarting Python. When
@@ -135,8 +146,37 @@ host = create_instance(load_config(".").user_options())
 pricing = host.load_remote("catalog/pricing")
 ```
 
-Run `federation types --project .` from the host project. Add
-`.federation/types` to mypy's `mypy_path` or Pyright's `extraPaths`.
+Run `federation types --project .` from the host project. This reads remote
+sources without executing them and writes stubs to `.federation/types`. Add
+that directory to mypy's `mypy_path` or Pyright's `extraPaths`. For mypy:
+
+```toml
+[tool.mypy]
+mypy_path = ".federation/types"
+```
+
+The stubs describe import paths such as `catalog.pricing`; they do not install
+runtime modules into the host's global import namespace. In ordinary host
+code, use a type-checking import alongside the runtime load:
+
+```python
+from typing import TYPE_CHECKING
+from module_federation import create_instance
+from module_federation.config import load_config
+
+host = create_instance(load_config(".").user_options())
+if TYPE_CHECKING:
+    from catalog import pricing
+else:
+    pricing = host.load_remote("catalog/pricing")
+
+assert pricing.total_cents(3) == 3600
+```
+
+Inside a federated remote that declares `catalog` in its own configuration,
+`from catalog import pricing` is resolved by that container's import scope.
+Refresh the generated types when the deployed remote API changes. The runtime's
+own inline type annotations are included in its installed package.
 
 ## Run the storefront
 
@@ -200,4 +240,5 @@ python examples/ray/run_demo.py --address auto \
   --v2-url "$ARTIFACT_ROOT/scoring_v2/mf-manifest.json"
 ```
 
-See [AGENTS.md](AGENTS.md) for contributor checks and releases.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, the architecture
+map, artifact checks and release guidance.

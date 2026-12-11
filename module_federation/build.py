@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
+import errno
 import fnmatch
 import importlib.metadata
 import importlib.util
 import json
 import logging
 import re
-import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import asdict
@@ -96,29 +97,49 @@ def _find_distribution(name: str, version: str, paths: list[str] | None = None) 
     return None
 
 
+def _cached_distribution(spec: SharedSpec, cache: Path) -> importlib.metadata.Distribution:
+    """Publish one completed pip installation for all outputs of a project."""
+    assert spec.version
+    target = cache / f"{_canonical(spec.distribution_name)}-{spec.version}"
+    cache.mkdir(parents=True, exist_ok=True)
+    with _publication_lock(target):
+        dist = _find_distribution(spec.distribution_name, spec.version, [str(target)])
+        if dist is not None:
+            return dist
+        if target.exists() or target.is_symlink():
+            raise BuildError(
+                f"Cached installation {target} has no metadata for "
+                f"{spec.distribution_name}=={spec.version}; inspect this cache entry before rebuilding."
+            )
+        if importlib.util.find_spec("pip") is None:
+            raise BuildError(
+                f"bundling {spec.distribution_name}=={spec.version} requires pip in the federation CLI environment. "
+                "For a uv tool installation, include --with pip."
+            )
+        with tempfile.TemporaryDirectory(prefix=f".{target.name}-", dir=cache) as directory:
+            stage = Path(directory) / "install"
+            command = [
+                sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
+                "--no-deps", "--target", str(stage), f"{spec.distribution_name}=={spec.version}",
+            ]  # fmt: skip
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            if result.returncode != 0:
+                raise BuildError(f"cannot vendor {spec.distribution_name}=={spec.version}: {result.stderr.strip()}")
+            if _find_distribution(spec.distribution_name, spec.version, [str(stage)]) is None:
+                raise BuildError(f"{spec.distribution_name}=={spec.version} installed no distribution metadata")
+            stage.replace(target)
+        dist = _find_distribution(spec.distribution_name, spec.version, [str(target)])
+        if dist is None:
+            raise BuildError(f"{spec.distribution_name}=={spec.version} installed no distribution metadata")
+        return dist
+
+
 def vendor(spec: SharedSpec, cache: Path) -> list[tuple[Path | bytes, str]]:
     """The files of a pure-Python distribution at exactly ``spec.version``, as ``(source, relative)`` pairs."""
     assert spec.version
     dist = _find_distribution(spec.distribution_name, spec.version)
     if dist is None:
-        target = cache / f"{_canonical(spec.distribution_name)}-{spec.version}"
-        if not target.is_dir():
-            if importlib.util.find_spec("pip") is None:
-                raise BuildError(
-                    f"bundling {spec.distribution_name}=={spec.version} requires pip in the federation CLI environment. "
-                    "For a uv tool installation, include --with pip."
-                )
-            command = [
-                sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
-                "--no-deps", "--target", str(target), f"{spec.distribution_name}=={spec.version}",
-            ]  # fmt: skip
-            result = subprocess.run(command, capture_output=True, text=True, check=False)
-            if result.returncode != 0:
-                shutil.rmtree(target, ignore_errors=True)
-                raise BuildError(f"cannot vendor {spec.distribution_name}=={spec.version}: {result.stderr.strip()}")
-        dist = _find_distribution(spec.distribution_name, spec.version, [str(target)])
-        if dist is None:
-            raise BuildError(f"{spec.distribution_name}=={spec.version} installed no distribution metadata")
+        dist = _cached_distribution(spec, cache)
     files = []
     for entry in dist.files or []:
         parts = entry.parts
@@ -176,7 +197,16 @@ def _publication_lock(dist: Path) -> Iterator[BinaryIO]:
             import msvcrt
 
             lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            # LK_LOCK gives up after ten attempts. A cold dependency install
+            # can take longer, so wait only on nonblocking lock contention.
+            while True:
+                try:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if exc.errno != errno.EACCES:
+                        raise
+                    time.sleep(0.1)
         else:
             import fcntl
 

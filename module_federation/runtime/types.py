@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from importlib._bootstrap import _DeadlockError, _ModuleLock
 from typing import Any, Literal, Protocol, TypedDict, Union
 
@@ -300,6 +300,11 @@ def _build(cls: type, value: Any) -> Any:
 
 def as_user_options(value: UserOptionsInput) -> UserOptions:
     opts: UserOptions = _build(UserOptions, value)
+    if isinstance(value, UserOptions):
+        # Normalization and the public helpers fill in fields on this record.
+        # Keep those defaults out of reusable caller options, while retaining
+        # the identity of remotes, plugins and shared providers like JS spread.
+        opts = replace(opts)
     if opts.remotes is not None:
         opts.remotes = [_build(Remote, r) for r in opts.remotes]
     if opts.shared is not None:
