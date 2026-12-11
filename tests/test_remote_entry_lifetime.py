@@ -104,8 +104,8 @@ def test_force_does_not_join_an_in_flight_fallback_for_the_previous_registration
     read, release = Event(), Event()
     load_sources = loader.load_sources
 
-    def pause_after_read(location, *args):
-        result = load_sources(location, *args)
+    def pause_after_read(location, *args, **kwargs):
+        result = load_sources(location, *args, **kwargs)
         if location == fallback and not read.is_set():
             read.set()
             assert release.wait(10)
