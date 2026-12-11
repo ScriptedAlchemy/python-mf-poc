@@ -228,9 +228,16 @@ class RemoteHandler:
         with federation_lock:
             previous = self.host.module_cache.get(name)
             self.host.module_cache[name] = module
+            self._registrations[name] = object()
             released = self._release_module(previous) if previous is not None else []
         _dispose(released)
         return module
+
+    def _get_registration(self, name_or_alias: str) -> object | None:
+        """Identify one registration so container import namespaces can follow replacements."""
+        with federation_lock:
+            remote = match_remote(self.host.options.remotes, name_or_alias)
+            return self._registrations.get(remote.name) if remote is not None else None
 
     def _module(self, name: str, remote_info: RemoteInfo) -> Module:
         """Gets or creates the registered remote's module with the federation lock held."""

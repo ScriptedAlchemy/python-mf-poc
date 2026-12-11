@@ -33,7 +33,7 @@ import importlib.util
 import linecache
 import re
 import sys
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable
 from importlib.machinery import ModuleSpec
 from itertools import count
 from types import ModuleType
@@ -112,10 +112,11 @@ def _allocate_prefix(name: str) -> str:
 class RemoteNamespace(ModuleType):
     """``import catalog`` inside a container: attributes load ``catalog/<attr>``."""
 
-    def __init__(self, scope: ContainerScope, request: str, fullname: str) -> None:
+    def __init__(self, scope: ContainerScope, request: str, fullname: str, registration: object | None) -> None:
         super().__init__(fullname)
         self.__dict__["_mf_scope"] = scope
         self.__dict__["_mf_request"] = request
+        self.__dict__["_mf_registration"] = registration
 
     def __getattr__(self, attr: str) -> Any:
         if attr.startswith("__"):
@@ -310,37 +311,60 @@ class ContainerScope:
         return False
 
     def _import_remote(self, top: str, rest: str, fromlist: Any) -> Any:
-        module = self.instance.load_remote(f"{top}/{rest.replace('.', '/')}") if rest else None
-        if rest and fromlist:
-            return module
-        with federation_lock:
-            namespace = self._remote_namespaces.get(top)
-            if namespace is None:
-                namespace = self._remote_namespaces[top] = RemoteNamespace(self, top, f"{self._inside}__remotes__.{top}")
-            if not rest:
+        handler = self.instance.remote_handler
+        while True:
+            registration = handler._get_registration(top)
+            module = self.instance.load_remote(f"{top}/{rest.replace('.', '/')}") if rest else None
+            with federation_lock:
+                # A force registration can finish while the expose is loading.
+                if registration is not handler._get_registration(top):
+                    continue
+                if rest and fromlist:
+                    return module
+                namespace = self._remote_namespaces.get(top)
+                if namespace is None or namespace._mf_registration is not registration:
+                    namespace = self._remote_namespaces[top] = RemoteNamespace(
+                        self, top, f"{self._inside}__remotes__.{top}", registration,
+                    )
+                if not rest:
+                    return namespace
+                parent: ModuleType = namespace
+                request = top
+                parts = rest.split(".")
+                for part in parts[:-1]:
+                    request = f"{request}/{part}"
+                    child = vars(parent).get(part)
+                    if not isinstance(child, ModuleType):
+                        child = RemoteNamespace(self, request, f"{parent.__name__}.{part}", registration)
+                        vars(parent)[part] = child
+                    parent = child
+                vars(parent)[parts[-1]] = module
                 return namespace
-            parent = namespace
-            request = top
-            parts = rest.split(".")
-            for part in parts[:-1]:
-                request = f"{request}/{part}"
-                child = vars(parent).get(part)
-                if not isinstance(child, ModuleType):
-                    child = RemoteNamespace(self, request, f"{parent.__name__}.{part}")
-                    vars(parent)[part] = child
-                parent = child
-            vars(parent)[parts[-1]] = module
-            return namespace
 
     def _import_shared(self, top: str, rest: str, fromlist: Any) -> Any:
         top_module = self._consume(top)
         module = importlib.import_module(f"{top_module.__name__}.{rest}") if rest else top_module
         if not fromlist:
             return top_module
-        for attr in fromlist:
-            if attr != "*" and not hasattr(module, attr):
-                try:
-                    importlib.import_module(f"{module.__name__}.{attr}")
-                except ModuleNotFoundError:
-                    pass
-        return module
+        return _shared_fromlist(module, fromlist)
+
+
+def _shared_fromlist(module: ModuleType, fromlist: Iterable[str], *, recursive: bool = False) -> ModuleType:
+    """Load package children without hiding an error raised inside a child."""
+    for attr in fromlist:
+        if not isinstance(attr, str):
+            raise TypeError(f"Item in from list must be str, not {type(attr).__name__}")
+        if attr == "*":
+            if not recursive and hasattr(module, "__all__"):
+                _shared_fromlist(module, module.__all__, recursive=True)
+        elif not hasattr(module, attr):
+            name = f"{module.__name__}.{attr}"
+            try:
+                importlib.import_module(name)
+            except ModuleNotFoundError as exc:
+                # Python allows a missing attribute to reach IMPORT_FROM, which
+                # reports "cannot import name". A child's missing dependency or
+                # a deliberate sys.modules[name] = None must retain its error.
+                if exc.name != name or sys.modules.get(name, ...) is None:
+                    raise
+    return module
