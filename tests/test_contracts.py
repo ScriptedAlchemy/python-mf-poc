@@ -1,3 +1,4 @@
+import ast
 import asyncio
 import importlib.util
 import json
@@ -300,6 +301,15 @@ def test_facade_generation_preserves_unowned_directories(tmp_path):
     with pytest.raises(ValueError, match="not owned"):
         generate_types(load_config(tmp_path), {}, facade="host_remotes")
     assert original.read_text() == "CUSTOM = True\n"
+
+
+def test_facade_remains_valid_when_literal_exports_have_no_python_identifiers(tmp_path):
+    provider(tmp_path / "provider", '__all__ = ["not-a-name", "class"]\n')
+    (tmp_path / "pyproject.toml").write_text('[tool.federation]\nname="host"\n[tool.federation.remotes]\ncatalog="provider/dist/mf-manifest.json"\n')
+    generate_types(load_config(tmp_path), {}, facade="host_remotes")
+    tree = ast.parse((tmp_path / "host_remotes" / "__init__.pyi").read_text())
+    view = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name.startswith("_RemoteAPI"))
+    assert len(view.body) == 1 and ast.unparse(view.body[0]) == "..."
 
 
 def test_failed_facade_publication_restores_previous_types_and_bindings(tmp_path, monkeypatch):

@@ -48,6 +48,7 @@ def write_facade(directory: Path, records: list[dict[str, Any]]) -> None:
         methods.append((name, api, contract))
         source.append(f"            {name!r}: RemoteContract(**{asdict(contract)!r}),")
         stub += [f"import {details['module']} as _api{index}", "", f"class {api}:"]
+        body_start = len(stub)
         for member, kind in details["exports"].items():
             if not member.isidentifier() or iskeyword(member):
                 continue
@@ -60,7 +61,7 @@ def write_facade(directory: Path, records: list[dict[str, Any]]) -> None:
         if details["dynamic"]:
             # Dynamic exports cannot be inferred without executing provider code.
             stub.append("    def __getattr__(self, name: str) -> _Any: ...")
-        elif not details["exports"]:
+        elif len(stub) == body_start:
             stub.append("    ...")
         stub.append("")
     source += ["        }, accept_release=accept_release)", ""]
