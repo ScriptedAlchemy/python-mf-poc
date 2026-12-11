@@ -98,7 +98,10 @@ and build isolation remain the frontend's responsibility. The temporary wheel
 is removed after the build. The build frontend is a build-time dependency.
 
 Direct wheel inputs must be portable Python 3 wheels with a purelib root,
-an ABI tag of none, and a platform tag of any. Wheel purelib and platlib data
+an ABI tag of none, and a platform tag of any. A version-specific generic tag
+such as py312 requires a compatible build interpreter. Versioned manifests also
+carry that tag's minimum Python version for host preflight, including when the
+wheel's METADATA omits Requires-Python. Wheel purelib and platlib data
 subtrees are normalized into the archive's import tree. Files intended for
 environment-wide scripts, headers, or data directories are rejected with an
 actionable message; put remote resources inside an importable package.

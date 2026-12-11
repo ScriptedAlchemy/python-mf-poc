@@ -9,12 +9,14 @@ import threading
 from concurrent.futures import TimeoutError
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 import pytest
 
 from module_federation import Remote, create_instance
 from module_federation import _build_packages as resolver
+from module_federation import _packaging as packaging
 from module_federation.build import BuildError, build
 from module_federation.config import FederationConfig, parse_table
 from module_federation.container.manifest import Manifest
@@ -26,7 +28,7 @@ def _write(root, files):
     for name, text in files.items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        path.write_bytes(text.encode("utf-8"))
 
 
 def _wheel(root, name, version, files, *, requires=(), requires_python=None, pure=True, tag="py3-none-any"):
@@ -278,6 +280,33 @@ def test_wheel_inputs_reject_unsupported_installation_semantics(tmp_path, file, 
     wheel = _wheel(tmp_path / "wheelhouse", "sample", "1.0", {file: "placeholder"}, tag=tag)
     with pytest.raises(BuildError, match=match):
         build(parse_table({"name": "provider", "wheels": [str(wheel)]}, tmp_path))
+
+
+def test_version_specific_python_wheel_tag_checks_builder_and_versioned_host(tmp_path, monkeypatch):
+    wheel = _wheel(tmp_path / "wheelhouse", "sample", "1.0", {"sample.py": "VALUE = 42\n"}, tag="py312-none-any")
+    config = parse_table({"name": "provider", "wheels": [str(wheel)], "manifestVersion": 1}, tmp_path)
+    monkeypatch.setattr(packaging, "sys", SimpleNamespace(version_info=(3, 11, 0)))
+    with pytest.raises(BuildError, match=r"requires Python >=3\.12"):
+        build(config)
+    monkeypatch.setattr(packaging, "sys", SimpleNamespace(version_info=(3, 12, 0)))
+    manifest, files = _archive(build(config))
+    assert manifest.requires_python == ">=3.12"
+    assert b"Requires-Python" not in files["sample-1.0.dist-info/METADATA"]
+    assert ">=3.12" in json.loads((tmp_path / "dist" / "mf-manifest.json").read_text())["python"]["requiresPython"]
+
+
+def test_compound_generic_tags_use_the_oldest_supported_minor(tmp_path):
+    wheel = _wheel(tmp_path / "wheelhouse", "sample", "1.0", {"sample.py": "VALUE = 42\n"}, tag="py310.py311-none-any")
+    manifest, _ = _archive(build(parse_table({
+        "name": "provider", "wheels": [str(wheel)], "manifestVersion": 1,
+    }, tmp_path)))
+    assert manifest.requires_python == ">=3.10"
+
+
+def test_project_asset_selection_rejects_versioned_native_libraries(tmp_path):
+    _write(tmp_path, {"sample/__init__.py": "", "sample/libsolver.so.1": "native placeholder"})
+    with pytest.raises(BuildError, match="compiled extension or native library"):
+        build(parse_table({"name": "provider", "include": ["sample/*"]}, tmp_path))
 
 
 def test_python_build_backend_output_is_used_without_scanning_project(tmp_path, monkeypatch):

@@ -6,6 +6,7 @@ import base64
 import csv
 import importlib.metadata
 import re
+import sys
 from dataclasses import dataclass
 from email.parser import BytesParser, Parser
 from hashlib import sha256
@@ -13,7 +14,7 @@ from io import StringIO
 from pathlib import Path, PurePosixPath
 from zipfile import BadZipFile, ZipFile
 
-from ._build_inputs import InputError, NATIVE_SUFFIXES
+from ._build_inputs import InputError, is_native_file
 from .config import _exact_pep440_key
 from .container.manifest import is_relative_file
 
@@ -26,12 +27,25 @@ class DistributionInput:
 
 
 def _native(relative: str, name: str) -> None:
-    file = PurePosixPath(relative)
-    if file.suffix.lower() in NATIVE_SUFFIXES or ".so." in file.name.lower():
+    if is_native_file(relative):
         raise InputError(
             f"{name} contains a compiled extension or native library ({relative}) and cannot be bundled. "
             'Install an ABI-compatible version in the host and share it with import = "installed", singleton = true.'
         )
+
+
+def _python_floor(tags: list[str]) -> tuple[int, int] | None:
+    """The oldest generic Python 3 tag accepted by the portable-wheel subset."""
+    minors = []
+    for value in tags:
+        if not value.endswith("-none-any"):
+            continue
+        for interpreter in value.removesuffix("-none-any").split("."):
+            if interpreter == "py3":
+                return (3, 0)
+            if match := re.fullmatch(r"py3(0|[1-9][0-9]*)", interpreter):
+                minors.append(int(match[1]))
+    return (3, min(minors)) if minors else None
 
 
 def _identity(metadata: bytes, where: str) -> tuple[str, str]:
@@ -86,8 +100,11 @@ def read_wheel(path: Path) -> DistributionInput:
                     f"Wheel {path.name} is not a portable pure-Python wheel (tags: {', '.join(tags) or 'missing'}). "
                     'Install its compatible native/platform distribution in the host and share it with import = "installed", singleton = true.'
                 )
-            if not any(any(tag.startswith("py3") for tag in value.split("-", 1)[0].split(".")) for value in tags):
+            floor = _python_floor(tags)
+            if floor is None:
                 raise InputError(f"Wheel {path.name} needs a portable Python 3 interpreter tag, such as py3-none-any")
+            if tuple(sys.version_info[:2]) < floor:
+                raise InputError(f"Wheel {path.name} requires Python >={floor[0]}.{floor[1]}; use a compatible build interpreter")
             files: dict[str, Path | bytes] = {}
             data_directory = f"{directory.removesuffix('.dist-info')}.data"
             for member in names:
@@ -175,5 +192,12 @@ def distribution_identities(files: dict[str, Path | bytes]) -> list[dict[str, st
         record = {"name": name, "version": version, "metadata": relative.rpartition("/")[0]}
         if requires := metadata.get("Requires-Python"):
             record["requiresPython"] = requires
+        wheel_source = files.get(f"{record['metadata']}/WHEEL")
+        if wheel_source is not None:
+            wheel_data = wheel_source.read_bytes() if isinstance(wheel_source, Path) else wheel_source
+            floor = _python_floor(BytesParser().parsebytes(wheel_data).get_all("Tag", []))
+            if floor is not None and floor[1]:
+                minimum = f">={floor[0]}.{floor[1]}"
+                record["requiresPython"] = ",".join(filter(None, (record.get("requiresPython"), minimum)))
         records.append(record)
     return records

@@ -17,6 +17,11 @@ class InputError(ValueError):
     pass
 
 
+def is_native_file(path: str | Path) -> bool:
+    file = Path(path)
+    return file.suffix.lower() in NATIVE_SUFFIXES or ".so." in file.name.lower()
+
+
 def _is_venv(path: Path) -> bool:
     return (path / "pyvenv.cfg").is_file()
 
@@ -139,7 +144,7 @@ def project_sources(config: FederationConfig, out: Path) -> tuple[dict[str, Owne
                 if path.suffix == ".pyi" or path.name == "py.typed" or any(
                     fnmatch.fnmatch(logical, pattern) for pattern in config.include
                 ):
-                    if path.suffix.lower() in NATIVE_SUFFIXES:
+                    if is_native_file(path):
                         raise InputError(
                             f"{path} is a compiled extension or native library and cannot be bundled. "
                             'Install it in the host and share it with import = "installed", singleton = true.'
