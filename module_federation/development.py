@@ -16,6 +16,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from ._build_inputs import _is_generated_facade
+from ._build_packages import _constraints
 from ._locations import file_path, is_url
 from .build import BuildError, build_project
 from .config import FederationConfig, load_config
@@ -52,7 +53,8 @@ def input_snapshot(config: FederationConfig, output: Path, *, ignored: tuple[Pat
     paths = {config.root}
     paths.update((config.root / path).resolve() for path in (getattr(config, "source_roots", None) or []))
     paths.update((config.root / path).resolve() for path in getattr(config, "packages", {}).values())
-    paths.update((config.root / path).resolve() for path in [*getattr(config, "wheels", []), *getattr(config, "constraints", [])])
+    paths.update((config.root / path).resolve() for path in config.wheels)
+    paths.update(Path(path) for path in _constraints([config.root / path for path in config.constraints]))
     result: dict[str, tuple[int, int]] = {}
 
     def remember(path: Path) -> None:

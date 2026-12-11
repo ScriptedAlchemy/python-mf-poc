@@ -19,15 +19,16 @@ from module_federation.stubs import CONTRACTS_FILE, generate_types
 from support import in_threads
 
 
-def provider(root, text="VALUE = 42\n", *, version="1.0.0"):
+def provider(root, text="VALUE = 42\n", *, version="1.0.0", expose="./api"):
     root.mkdir(parents=True, exist_ok=True)
     (root / "pyproject.toml").write_text(
-        f'[tool.federation]\nname="catalog"\nversion="{version}"\n[tool.federation.exposes]\n"./api"="api"\n'
+        f'[tool.federation]\nname="catalog"\nversion="{version}"\n[tool.federation.exposes]\n{json.dumps(expose)}="api"\n'
     )
     (root / "api.py").write_text(text)
     entry = build_project(root) / "mf-manifest.json"
     manifest = Manifest.parse(json.loads(entry.read_text()), str(entry))
-    return entry, RemoteContract("catalog/api", manifest.release_id, "catalog", "./api", manifest.version)
+    request = "catalog" if expose == "." else "catalog/" + expose[2:]
+    return entry, RemoteContract(request, manifest.release_id, "catalog", expose, manifest.version)
 
 
 def host(entry, *plugins):
@@ -143,6 +144,34 @@ def test_contract_allows_other_loads_during_initialization_and_after_completion(
     })
     assert load_checked(instance, contract).VALUE == 42
     assert observed == [99, 99]
+
+
+@pytest.mark.parametrize("expose", ["./api", "."])
+def test_share_discovery_during_initialization_cannot_skip_the_contract_guard(tmp_path, expose):
+    from module_federation.runtime._loads import current_load
+
+    entry, contract = provider(tmp_path / "provider", expose=expose)
+    marker = tmp_path / "unverified-executed"
+    _, current = provider(
+        tmp_path / "provider", f"from pathlib import Path\nPath({str(marker)!r}).write_text('yes')\nVALUE = 99\n",
+        expose=expose,
+    )
+    observed = []
+
+    def initialize(args):
+        observed.append(args["origin"].load_share("utility")())
+
+    instance = create_instance({
+        "name": "host", "remotes": [Remote("catalog", str(entry))],
+        "shared": {"utility": {"version": "1.0.0", "get": lambda: lambda: "provided"}},
+        "plugins": [{"name": "initialize-shared", "before_init_remote": initialize}],
+    })
+    with pytest.raises(ContractMismatchError, match="generated types require"):
+        load_checked(instance, contract)
+    assert observed == ["provided"] and not marker.exists()
+    assert current_load() is None
+    assert load_checked(instance, current).VALUE == 99
+    assert current_load() is None
 
 
 @pytest.mark.parametrize("checked", [False, True])
@@ -347,3 +376,49 @@ def test_src_layout_build_ships_authored_contract_without_executing_provider(tmp
     stub = (output / "catalog" / "_mf_sources" / "catalog" / "api.pyi").read_text()
     assert "sku: str" in stub and "def price(sku: str) -> int:" in stub
     assert "RuntimeError" not in stub
+
+
+@pytest.mark.parametrize("helper", ["models.pyi", "models/__init__.pyi"])
+def test_authored_contract_can_reexport_classes_from_types_only_modules(tmp_path, monkeypatch, helper):
+    pytest.importorskip("mypy")
+    root = tmp_path / "provider"
+    package = root / "src" / "catalog"
+    package.mkdir(parents=True)
+    (root / "pyproject.toml").write_text(
+        '[tool.federation]\nname="catalog"\nsourceRoots=["src"]\n'
+        '[tool.federation.exposes]\n"./api"="catalog.api"\n'
+    )
+    (package / "__init__.py").write_text("")
+    (package / "api.py").write_text("raise RuntimeError('contract extraction must not run this')\n")
+    (package / "api.pyi").write_text(
+        'from .models import Product, Private\n__all__ = ["Product", "price"]\n'
+        'def price(sku: str) -> int: ...\n'
+    )
+    model = package / helper
+    model.parent.mkdir(parents=True, exist_ok=True)
+    model.write_text(
+        'class Product:\n    sku: str\n    def __init__(self, sku: str) -> None: ...\n'
+        'class Private: ...\n'
+    )
+    entry = build_project(root) / "mf-manifest.json"
+    manifest = Manifest.parse(json.loads(entry.read_text()), str(entry))
+    assert "catalog.models" not in manifest.modules
+    (tmp_path / "pyproject.toml").write_text('[tool.federation]\nname="host"\n[tool.federation.remotes]\ncatalog="provider/dist/mf-manifest.json"\n')
+    output = generate_types(load_config(tmp_path), {}, facade="host_remotes")
+    exports = json.loads((output / CONTRACTS_FILE).read_text())["remotes"][0]["exposes"]["./api"]["exports"]
+    assert exports["Product"] == "class" and "Private" not in exports
+    monkeypatch.setenv("MYPYPATH", os.pathsep.join([str(output), str(Path(__file__).resolve().parents[1])]))
+    (tmp_path / "mypy.ini").write_text("[mypy]\n[mypy-module_federation.*]\nfollow_imports = silent\n")
+    (tmp_path / "consumer.py").write_text(
+        'from module_federation import create_instance\nfrom host_remotes import bind\n'
+        'api = bind(create_instance({"name": "host"})).load_catalog_api()\n'
+        'sku: str = api.Product("mug").sku\n'
+        'api.Product(42)\napi.Private\n'
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "mypy", "--no-incremental", "--cache-dir", os.devnull, "consumer.py"],
+        cwd=tmp_path, capture_output=True, text=True,
+    )
+    errors = [line for line in result.stdout.splitlines() if ": error:" in line]
+    assert result.returncode == 1 and len(errors) == 2, result.stdout + result.stderr
+    assert all("consumer.py:" in error for error in errors), result.stdout

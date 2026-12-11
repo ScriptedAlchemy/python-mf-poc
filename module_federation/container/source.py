@@ -100,12 +100,14 @@ def load_sources(
     *,
     policy: FetchPolicy | None = None,
     lazy: bool = False,
+    validate_environment: bool = True,
 ) -> tuple[Manifest, ArchivedSources | LazyArchivedSources]:
     def read_manifest() -> Manifest:
         raw = _fetch(location, origin, remote_info, "manifest", context, policy)
         try:
             manifest = Manifest.parse(json.loads(raw), location)
-            manifest.check_environment()
+            if validate_environment:
+                manifest.check_environment()
             return manifest
         except ValueError as exc:
             coded_error(RUNTIME_013, {"manifestUrl": location}, f"{type(exc).__name__}: {exc}")

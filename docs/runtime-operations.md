@@ -36,6 +36,8 @@ that includes streaming and background work that still needs the old code.
 `promote()` atomically changes the release returned by new leases and retires
 its predecessor. A prepared candidate can instead be discarded with `retire()`.
 Validation may raise or return `False`; rejection preserves the active release.
+Retirement requested during validation also rejects preparation. Cleanup waits
+until the validator finishes, so its private imports remain available meanwhile.
 
 The manager's logical name is used by `lease()`. It does not redirect arbitrary
 `host.load_remote("catalog/...")` calls or rewrite another container's declared
@@ -108,7 +110,9 @@ functions such as `handle`. Cancellation of a preparation is deferred until the
 worker finishes, then its unclaimed candidate is retired. Cancellation does not
 roll back a completed promotion. Cleanup failures are reported while unwinding.
 `release.await_retired(timeout=...)` waits without occupying a worker thread and
-can be cancelled independently.
+can be cancelled independently. `aclose(wait=True)` also waits for preparation
+and leases without occupying an executor worker; cleanup still runs off the
+event-loop thread.
 
 ## Inspect state and explain a share choice
 

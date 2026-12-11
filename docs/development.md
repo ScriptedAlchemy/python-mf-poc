@@ -29,7 +29,9 @@ def price(sku: str) -> int: ...
 The builder includes paired `.pyi` files. Type generation prefers them to the
 implementation and preserves their explicit import and reexport rules. This is
 useful for decorators, dynamically created attributes, overloads, and APIs whose
-implementation annotations are incomplete. The generator reads the archive and
+implementation annotations are incomplete. Contracts can import shipped
+`.pyi`-only helper modules; those declarations are available to the checker
+without adding executable modules to the runtime manifest. The generator reads the archive and
 parses its sources; it does not import or execute provider code.
 
 Without a `.pyi`, generation retains annotations, declarations, type aliases,

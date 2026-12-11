@@ -30,9 +30,18 @@ Schema 1 adds the following optional fields under `python`:
 | `installedRequirements` | Distribution names mapped to exact PEP 440 versions, or `"*"` for presence. |
 | `distributions` | Exact bundled distribution versions, retaining epochs, post releases and local labels. |
 
-Environment prerequisites are checked after reading the manifest and before
-fetching its source archive. A missing installed prerequisite is an error with
+Runtime loads check environment prerequisites after reading the manifest and
+before fetching its source archive. A missing installed prerequisite is an error with
 provisioning guidance; the runtime never runs pip to alter the host environment.
+Static type generation validates the manifest schema and archive integrity but
+does not require the producer's interpreter, installed distributions, or runtime
+capabilities. It reads declarations without executing provider code.
+
+The runtime recognizes `python-source-v1`, `private-imports`, `share-scopes`,
+`release-identity`, `package-resources`, `distribution-metadata`, and
+`typed-contracts`. Declare only capabilities the remote requires. A capability
+check confirms runtime support; application features such as generated typed
+bindings still need to be selected by the host.
 
 `requiresPython` accepts comma-intersected numeric release constraints such as
 `">=3.11,<4"`, `"~=3.11.2"`, or `">=3.11,!=3.13.*"`. Operators are `>=`, `>`,

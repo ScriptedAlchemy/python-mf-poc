@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .container.manifest import Manifest
+from .runtime._loads import current_load
 from .runtime.core import ModuleFederation
 from .runtime.hooks import call_sync, require_sync_callback
 
@@ -30,7 +31,6 @@ class ContractMismatchError(ValueError):
 
 
 _active: ContextVar[object | None] = ContextVar("federation_contract_load", default=None)
-_request_depth: ContextVar[int] = ContextVar("federation_contract_request_depth", default=0)
 _validating_contracts: ContextVar[frozenset[tuple[int, str, str]]] = ContextVar(
     "federation_validating_contracts", default=frozenset(),
 )
@@ -55,6 +55,7 @@ def load_checked(
     if key in _validating_contracts.get():
         raise ContractMismatchError("A release validator must not recursively load its own contracted expose")
     operation = object()
+    parent = current_load()
     checked = False
     failure: ContractMismatchError | None = None
     validating = False
@@ -63,9 +64,9 @@ def load_checked(
     def in_operation(args: Mapping[str, Any]) -> bool:
         return _active.get() is operation and args.get("origin") is host and not finished
 
-    def before_request(args: Mapping[str, Any]) -> None:
-        if in_operation(args):
-            _request_depth.set(_request_depth.get() + 1)
+    def direct_load() -> bool:
+        frame = current_load()
+        return frame is not None and frame.parent is parent and frame.origin is host
 
     def matches(args: Mapping[str, Any]) -> bool:
         info = args.get("module_info", args.get("remote"))
@@ -81,7 +82,7 @@ def load_checked(
         if validating and matches(args):
             failure = ContractMismatchError("A release validator must not recursively load its own contracted expose")
             raise failure
-        if _request_depth.get() != 1:
+        if not direct_load():
             return
         if not matches(args):
             failure = ContractMismatchError(
@@ -116,25 +117,19 @@ def load_checked(
 
     def after_load_remote(args: Mapping[str, Any]) -> None:
         nonlocal failure, finished
-        if not in_operation(args):
+        if not in_operation(args) or not direct_load():
             return
-        depth = _request_depth.get()
-        if depth == 1:
-            finished = True
-            if args.get("recovered"):
-                failure = ContractMismatchError(
-                    f"Remote {contract.request!r} returned an error-hook fallback without a verified release contract"
-                )
-        _request_depth.set(max(0, depth - 1))
+        finished = True
+        if args.get("recovered"):
+            failure = ContractMismatchError(
+                f"Remote {contract.request!r} returned an error-hook fallback without a verified release contract"
+            )
 
-    requests = host.remote_handler.hooks.lifecycle.before_request
     before = host.loader_hook.lifecycle.before_get_expose
     after = host.remote_handler.hooks.lifecycle.after_load_remote
-    requests.on(before_request, prepend=True)
     before.on(before_get_expose, prepend=True)
     after.on(after_load_remote, prepend=True)
     token = _active.set(operation)
-    depth_token = _request_depth.set(0)
     try:
         result = host.load_remote(contract.request)
         if failure is not None:
@@ -146,9 +141,7 @@ def load_checked(
             )
         return result
     finally:
-        _request_depth.reset(depth_token)
         _active.reset(token)
-        requests.remove(before_request)
         before.remove(before_get_expose)
         after.remove(after_load_remote)
 

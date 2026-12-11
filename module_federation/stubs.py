@@ -17,8 +17,8 @@ from typing import Any
 from ._facades import FACADE_MARKER, FACADE_VERSION, write_facade
 from .build import _publication_lock
 from .config import FederationConfig
-from .container.manifest import Manifest
-from .container.source import ArchivedSources, load_sources
+from .container.manifest import Manifest, OwnedModule
+from .container.source import ArchivedSources, LazyArchivedSources, load_sources
 from .runtime.core import ModuleFederation
 from .runtime.module import get_remote_info
 
@@ -189,8 +189,8 @@ def _implicit_exports(body: list[ast.stmt]) -> set[str] | None:
 
 
 class _Imports(ast.NodeTransformer):
-    def __init__(self, manifest: Manifest, prefix: str) -> None:
-        self.manifest = manifest
+    def __init__(self, manifest: Manifest, prefix: str, modules: dict[str, OwnedModule]) -> None:
+        self.modules = modules
         self.prefix = prefix
         self.external = {s.name for s in manifest.shared} | {
             name for r in manifest.remotes for name in (r.name, r.alias) if name is not None
@@ -201,13 +201,13 @@ class _Imports(ast.NodeTransformer):
 
     def _require(self, name: str) -> None:
         while name:
-            if name in self.manifest.modules:
+            if name in self.modules:
                 self.pending.add(name)
             name = name.rpartition(".")[0]
 
     def _is_private(self, name: str) -> bool:
         top = name.partition(".")[0]
-        return top in self.manifest.modules and top not in self.external
+        return top in self.modules and top not in self.external
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> ast.ImportFrom:
         name = node.module or ""
@@ -265,6 +265,7 @@ def _export_details(trees: dict[str, tuple[ast.Module, str]], module: str) -> di
     public: dict[str, set[str]] = {}
     for name, (tree, package) in trees.items():
         bindings: dict[str, tuple[str, str, str]] = {}
+        visible: set[str] = set()
         explicit: set[str] | None = None
 
         def visit(body: list[ast.stmt]) -> None:
@@ -272,22 +273,28 @@ def _export_details(trees: dict[str, tuple[ast.Module, str]], module: str) -> di
             for node in body:
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     bindings[node.name] = ("function", "", "")
+                    visible.add(node.name)
                 elif isinstance(node, ast.ClassDef):
                     bindings[node.name] = ("class", "", "")
+                    visible.add(node.name)
                 elif isinstance(node, ast.ImportFrom) and node.module != "__future__":
                     target = resolve_name("." * node.level + (node.module or ""), package) if node.level else node.module or ""
                     for alias in node.names:
-                        if alias.name != "*" and alias.asname is not None:
-                            bindings[alias.asname] = ("import", target, alias.name)
+                        if alias.name != "*":
+                            bindings[alias.asname or alias.name] = ("import", target, alias.name)
+                            if alias.asname is not None:
+                                visible.add(alias.asname)
                 elif isinstance(node, ast.Import):
                     for alias in node.names:
+                        bindings[alias.asname or alias.name.partition(".")[0]] = ("unknown", "", "")
                         if alias.asname is not None:
-                            bindings[alias.asname] = ("unknown", "", "")
+                            visible.add(alias.asname)
                 elif isinstance(node, (ast.Assign, ast.AnnAssign)):
                     targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                     for binding_target in targets:
                         if isinstance(binding_target, ast.Name):
                             bindings[binding_target.id] = ("value", "", "")
+                            visible.add(binding_target.id)
                             if binding_target.id == "__all__":
                                 try:
                                     exports = ast.literal_eval(node.value) if node.value is not None else None
@@ -302,7 +309,7 @@ def _export_details(trees: dict[str, tuple[ast.Module, str]], module: str) -> di
 
         visit(tree.body)
         definitions[name] = bindings
-        public[name] = explicit if explicit is not None else {key for key in bindings if not key.startswith("_")}
+        public[name] = explicit if explicit is not None else {key for key in visible if not key.startswith("_")}
 
     def kind(name: str, member: str, seen: set[tuple[str, str]]) -> str:
         key = (name, member)
@@ -341,7 +348,40 @@ def _dynamic_exports(tree: ast.Module | None) -> bool:
     return False
 
 
-def _write_remote(directory: Path, namespace: str, manifest: Manifest, source: ArchivedSources) -> dict[str, Any]:
+def _stub_modules(manifest: Manifest, members: set[str]) -> dict[str, OwnedModule]:
+    """Index declarations separately from executable manifest modules.
+
+    A producer may compose an API contract with .pyi-only helper modules.
+    They must be available to the checker without becoming runtime imports.
+    """
+    modules = dict(manifest.modules)
+    for name, module in tuple(modules.items()):
+        if module.file is not None:
+            authored = module.file.removesuffix(".py") + ".pyi"
+            if authored in members:
+                modules[name] = OwnedModule(name, authored, module.package)
+    for member in sorted(members, key=lambda item: (not item.endswith("/__init__.pyi"), item)):
+        if not member.endswith(".pyi"):
+            continue
+        parts = member.removesuffix(".pyi").split("/")
+        package = parts[-1] == "__init__"
+        if package:
+            parts.pop()
+        if not parts or not all(part.isidentifier() and not iskeyword(part) for part in parts):
+            continue
+        name = ".".join(parts)
+        parents = [".".join(parts[:index]) for index in range(1, len(parts))]
+        if any(parent in modules and not modules[parent].package for parent in parents):
+            continue
+        existing = modules.get(name)
+        if existing is None or (existing.package and existing.file is None and package):
+            modules[name] = OwnedModule(name, member, package)
+            for parent in parents:
+                modules.setdefault(parent, OwnedModule(parent, None, True))
+    return modules
+
+
+def _write_remote(directory: Path, namespace: str, manifest: Manifest, source: ArchivedSources | LazyArchivedSources) -> dict[str, Any]:
     exposes = {tuple(path[2:].split("/")) if path != "." else (): module for path, module in manifest.exposes.items()}
     packages = {parts[:i] for parts in exposes for i in range(len(parts))} | {()}
     packages.update(parts for parts, module in exposes.items() if manifest.modules[module].package)
@@ -351,7 +391,8 @@ def _write_remote(directory: Path, namespace: str, manifest: Manifest, source: A
     while any(parts and parts[0].casefold() == private for parts in exposes):
         private += "_"
     prefix = f"{namespace}.{private}"
-    transformer = _Imports(manifest, prefix)
+    modules = _stub_modules(manifest, set(source.names()))
+    transformer = _Imports(manifest, prefix, modules)
     root = directory / namespace
     _write_stub(root / private / "__init__.pyi", "")
 
@@ -367,20 +408,18 @@ def _write_remote(directory: Path, namespace: str, manifest: Manifest, source: A
 
     written: set[str] = set()
     trees: dict[str, tuple[ast.Module, str]] = {}
-    archive_members = set(source.names())
     while transformer.pending - written:
         name = min(transformer.pending - written)
         written.add(name)
-        module = manifest.modules[name]
+        module = modules[name]
         source_parts = name.split(".")
         _valid_parts(source_parts, f"Source module {name!r}")
         path = root / private / Path(*source_parts)
         path = path / "__init__.pyi" if module.package else path.with_suffix(".pyi")
         stub = ""
         if module.file is not None:
-            authored = module.file.removesuffix(".py") + ".pyi"
-            transformer.authored_stub = authored in archive_members
-            text, origin = source.read(authored if transformer.authored_stub else module.file)
+            transformer.authored_stub = module.file.endswith(".pyi")
+            text, origin = source.read(module.file)
             tree = ast.parse(text, filename=origin)
             tree.body = _declarations(tree.body, _typing_names(tree))
             exports = None if transformer.authored_stub else _implicit_exports(tree.body)
@@ -466,7 +505,7 @@ def generate_types(config: FederationConfig, overrides: dict[str, str], *, facad
             if facade_path is not None and namespace.casefold() == facade_path.name.casefold():
                 raise ValueError(f"Facade package {namespace!r} conflicts with a remote import name")
             names.add(namespace.casefold())
-            manifest, source = load_sources(remote.entry, origin, get_remote_info(remote))
+            manifest, source = load_sources(remote.entry, origin, get_remote_info(remote), validate_environment=False)
             with source.archive:
                 details = _write_remote(stage, namespace, manifest, source)
             records.append({
