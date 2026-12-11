@@ -27,7 +27,10 @@ RUNTIME_DESC = {
     RUNTIME_003: "Failed to get manifest.",
     RUNTIME_004: "Failed to locate remote.",
     RUNTIME_008: "Failed to load script resources.",
-    RUNTIME_009: "Please call createInstance first.",
+    RUNTIME_009: (
+        "Call init(...) before using module-level helpers, or call methods on "
+        "the instance returned by create_instance(...)."
+    ),
     RUNTIME_010: (
         "The name option cannot be changed after initialization. If you want to "
         'create a new instance with a different name, please use "createInstance" api.'
