@@ -130,8 +130,10 @@ def local_cluster(directory: Path):
     os.environ.update(env)
     cluster = Cluster()
     try:
-        cluster.add_node(node_ip_address="127.0.0.1", num_cpus=1, include_dashboard=False)
-        cluster.add_node(node_ip_address="127.0.0.1", num_cpus=1)
+        # Ray canonicalizes loopback bootstrap addresses to the host's node IP.
+        # Let both nodes choose that same address so the driver can reach GCS.
+        cluster.add_node(num_cpus=1, include_dashboard=False)
+        cluster.add_node(num_cpus=1)
         yield cluster.address
     finally:
         try:
