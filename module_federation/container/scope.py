@@ -43,6 +43,7 @@ from ..runtime.core import ModuleFederation
 from ..runtime.global_state import federation_lock
 from ..runtime.payloads import ImportKind, ResolveImportPayload
 from .manifest import OwnedModule
+from .resources import ArchiveReader, ContainerMetadata, ContainerResources, ResourceSource
 
 ROOT = "__mf__"
 
@@ -55,6 +56,12 @@ class _Loader(importlib.abc.Loader):
 
     def __init__(self, scope: ContainerScope, record: OwnedModule) -> None:
         self.scope, self.record = scope, record
+
+    def get_resource_reader(self, fullname: str) -> ArchiveReader | None:
+        if not self.record.package or self.scope.resources is None:
+            return None
+        path = self.record.file.rpartition("/")[0] if self.record.file else self.record.name.replace(".", "/")
+        return ArchiveReader(self.scope.resources, path, self.scope._check_live)
 
     def exec_module(self, module: ModuleType) -> None:
         scope, file = self.scope, self.record.file
@@ -141,6 +148,9 @@ class ContainerImportlib(ModuleType):
             self.__dict__[attr] = getattr(importlib, attr)
         self.__dict__["_mf_scope"] = scope
         self.__dict__["__import__"] = scope._import
+        self.__dict__["resources"] = ContainerResources(scope)
+        if scope.resources is not None:
+            self.__dict__["metadata"] = ContainerMetadata(scope, scope.resources)
 
     def __getattr__(self, attr: str) -> Any:
         return getattr(importlib, attr)
@@ -168,6 +178,8 @@ class ContainerScope:
         instance: ModuleFederation,
         shared_names: Collection[str],
         consume: Callable[[str], ModuleType],
+        *,
+        resources: ResourceSource | None = None,
     ) -> None:
         self.prefix = _allocate_prefix(name)
         self.owned = owned
@@ -175,6 +187,7 @@ class ContainerScope:
         self.shared_names = shared_names
         self._read = read
         self._consume = consume
+        self.resources = resources
         self._inside = self.prefix + "."
         # Owned modules that finished executing, so a repeated import skips the import system.
         self._ready: dict[str, ModuleType] = {}
@@ -283,6 +296,8 @@ class ContainerScope:
                 return self._from_local(name, fromlist)
             module = self.require(name)
             return self.require(top) if rest else module
+        if name in ("importlib.resources", "importlib.metadata") and fromlist:
+            return getattr(self.importlib, name.partition(".")[2])
         module = builtins.__import__(name, globals, locals, fromlist, level)
         return self.importlib if module is importlib else module
 

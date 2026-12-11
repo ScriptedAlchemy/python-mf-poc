@@ -134,6 +134,7 @@ class Container:
             self.instance,
             self._consumes,
             self._consume,
+            resources=source,
         )
         initialize_container_options(self, options)
         set_global_federation_instance(self.instance)
