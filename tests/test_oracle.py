@@ -34,6 +34,7 @@ def test_oracle_replay_matches_upstream(recording):
     for scenario in oracle["scenarios"]:
         got = replay.run_scenario(adapter, scenario)
         want = scenario["expected"]
+        assert len(want["results"]) == len(got["results"]) == len(scenario["steps"])
         if got["scopes"] != want["scopes"]:
             mismatched.append((scenario["id"], "scopes"))
         for i, (w, g) in enumerate(zip(want["results"], got["results"])):
@@ -44,3 +45,27 @@ def test_oracle_replay_matches_upstream(recording):
                 mismatched.append((scenario["id"], i))
     assert mismatched == [], f"{len(mismatched)} mismatches, first: {mismatched[:5]}"
     assert len(oracle["scenarios"]) == 400
+
+
+TRACE_DEFINITIONS = json.loads((ORACLE / "trace-scenarios.json").read_text())
+TRACE_RESULTS = json.loads((ORACLE / "oracle-traces.json").read_text())
+
+
+def test_focused_trace_catalog_is_complete():
+    recorded = [scenario["id"] for scenario in TRACE_RESULTS["scenarios"]]
+    declared = [scenario["id"] for scenario in TRACE_DEFINITIONS]
+    assert recorded == declared
+    assert len(set(recorded)) == len(recorded)
+
+
+@pytest.mark.parametrize("definition", TRACE_DEFINITIONS, ids=lambda scenario: scenario["id"])
+def test_focused_upstream_traces(definition):
+    spec = importlib.util.spec_from_file_location("trace_replay", ORACLE / "trace_replay.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    matches = [scenario for scenario in TRACE_RESULTS["scenarios"] if scenario["id"] == definition["id"]]
+    assert len(matches) == 1
+    expected = matches[0]
+    result = module.run_scenario(definition)
+    assert len(result["results"]) == len(expected["results"]) == len(definition["steps"])
+    assert result == expected

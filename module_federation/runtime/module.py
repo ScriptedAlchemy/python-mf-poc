@@ -17,6 +17,7 @@ from .errors import (
     coded_error,
 )
 from .global_state import GLOBAL_LOADING, EntryLoading, ScopedEntry, federation_lock
+from .hooks import call_sync, require_sync_callback
 from .types import (
     DEFAULT_SCOPE,
     CircularLoading,
@@ -362,7 +363,8 @@ class Module:
             if not callable(getattr(entry, "init", None)):
                 coded_error(RUNTIME_002, error_args)
             try:
-                entry.init(
+                call_sync(
+                    entry.init, f"Remote {self.remote_info.name!r} init",
                     container_options["share_scope"],
                     container_options["init_scope"],
                     container_options["remote_entry_init_options"],
@@ -396,7 +398,7 @@ class Module:
             )
             factory = hook_factory if callable(hook_factory) else None
             if js_falsy(factory):
-                factory = entry.get(expose)
+                factory = call_sync(entry.get, f"Remote {self.remote_info.name!r} get({expose!r})", expose)
             if js_falsy(factory):
                 exposes = getattr(entry, "exposes", None)
                 coded_error(
@@ -435,12 +437,13 @@ class Module:
             )
             raise
 
+        require_sync_callback(factory, f"Remote {self.remote_info.name!r} factory for {expose!r}")
         if not load_factory:
             return factory
         context = {"id": id, "expose": expose, "module_info": self.remote_info, "load_factory": load_factory, "origin": self.host}
         loader.before_execute_factory.emit(dict(context))
         try:
-            content = factory()
+            content = call_sync(factory, f"Remote {self.remote_info.name!r} factory for {expose!r}")
             loader.after_execute_factory.emit({**context, "expose_module": content, "error": None})
         except Exception as execute_error:
             loader.after_execute_factory.emit({**context, "expose_module": None, "error": execute_error})

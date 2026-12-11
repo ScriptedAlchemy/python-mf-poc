@@ -114,15 +114,17 @@ class ContainerResources(ModuleType):
             function = getattr(resources, name)
 
             def scoped(package: Any, *args: Any, **kwargs: Any) -> Any:
-                return function(self._package(package), *args, **kwargs)
+                return function(self._package(package, sys._getframe(1).f_globals), *args, **kwargs)
 
             return scoped
         return getattr(resources, name)
 
-    def _package(self, anchor: Any) -> Any:
+    def _package(self, anchor: Any, caller: dict[str, Any]) -> Any:
         self._scope._check_live()
-        if isinstance(anchor, str) and anchor in self._scope.owned:
-            return self._scope.require(anchor)
+        if isinstance(anchor, str):
+            top = anchor.partition(".")[0]
+            if top in self._scope.owned or top in self._scope.shared_names:
+                return self._scope._import(anchor, caller, None, ("__name__",))
         return anchor
 
     def files(self, anchor: Any = None, **kwargs: Any) -> Traversable:
@@ -134,7 +136,7 @@ class ContainerResources(ModuleType):
             raise TypeError(f"Unexpected resource arguments: {', '.join(kwargs)}")
         if anchor is None:
             anchor = sys._getframe(1).f_globals.get("__package__")
-        return resources.files(self._package(anchor))
+        return resources.files(self._package(anchor, sys._getframe(1).f_globals))
 
 
 def _normalized(name: str) -> str:

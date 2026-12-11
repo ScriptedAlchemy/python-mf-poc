@@ -11,4 +11,5 @@ prune examples/*/*/build
 include tools/archive_probe.py tools/check_distribution.py tools/benchmark_artifacts.py
 include tools/oracle/replay.py tools/oracle/oracle.cjs
 include tools/oracle/oracle.json tools/oracle/oracle-sparse.json
+include tools/oracle/traces.cjs tools/oracle/trace-scenarios.json tools/oracle/oracle-traces.json tools/oracle/trace_replay.py
 recursive-include .github/workflows *.yml

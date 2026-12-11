@@ -21,7 +21,7 @@ from ..config import installed_version, semver_from_pep440
 from ..runtime.core import ModuleFederation
 from ..runtime.errors import RUNTIME_004, RUNTIME_012, coded_error
 from ..runtime.global_state import ScopedEntry, federation_lock, get_global_host_plugins, set_global_federation_instance
-from ..runtime.hooks import plugin_name
+from ..runtime.hooks import call_sync, plugin_name
 from ..runtime.module import create_remote_entry_init_options, get_remote_info
 from ..runtime.remote import match_remote
 from ..runtime.share_utils import array_options
@@ -229,8 +229,8 @@ class Container:
         if factory is False:
             if getter is None:
                 coded_error(RUNTIME_012, {"shareKey": pkg_name})
-            factory = getter()
-        module = factory()
+            factory = call_sync(getter, f"Shared fallback {pkg_name!r} getter")
+        module = call_sync(factory, f"Shared provider {pkg_name!r} factory")
         # A module that is still executing is not cached, so the next thread reaches it through
         # the import system and waits for it there.
         if is_initializing(module):
