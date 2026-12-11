@@ -17,10 +17,20 @@ def _remotes(pairs: list[str]) -> dict[str, str]:
     out = {}
     for pair in pairs:
         name, sep, url = pair.partition("=")
-        if not sep:
-            raise SystemExit(f"--remote expects name=url, got {pair!r}")
+        if not sep or not name.strip() or not url.strip():
+            raise ValueError(f"--remote expects non-empty NAME=URL, got {pair!r}")
         out[name] = url
     return out
+
+
+def _port(value: str) -> int:
+    try:
+        port = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("port must be an integer from 0 to 65535") from exc
+    if not 0 <= port <= 65535:
+        raise argparse.ArgumentTypeError("port must be an integer from 0 to 65535")
+    return port
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -38,7 +48,7 @@ def main(argv: list[str] | None = None) -> int:
         cmd.add_argument("--remote", action="append", default=[], metavar="NAME=URL", help="override a remote's entry")
         if name == "serve":
             cmd.add_argument("--host", default="127.0.0.1")
-            cmd.add_argument("--port", type=int, default=8001)
+            cmd.add_argument("--port", type=_port, default=8001)
     args = parser.parse_args(argv)
 
     try:
@@ -49,19 +59,19 @@ def main(argv: list[str] | None = None) -> int:
             print(f"wrote {output}")
             return 0
         dist = build_project(project, args.out, overrides)
+        print(f"built {dist / 'mf-manifest.json'}", flush=True)
+        if args.command == "serve":
+            server, base = serve(dist, args.host, args.port)
+            print(f"serving {dist} at {base}mf-manifest.json", flush=True)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                server.server_close()
     except (BuildError, FederationError, ValueError, OSError, SyntaxError) as exc:
         print(f"federation: {exc}", file=sys.stderr)
         return 1
-    print(f"built {dist / 'mf-manifest.json'}", flush=True)
-    if args.command == "serve":
-        server, base = serve(dist, args.host, args.port)
-        print(f"serving {dist} at {base}mf-manifest.json", flush=True)
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            pass
-        finally:
-            server.server_close()
     return 0
 
 

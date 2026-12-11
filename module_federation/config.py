@@ -49,6 +49,12 @@ def reject_unknown_fields(table: dict[str, Any], fields: set[str], where: str) -
             raise ValueError(f"{where} has unknown field {key!r}. Did you mean {closest!r}?")
 
 
+def _nonempty_string(value: Any, where: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{where} must be a non-empty string")
+    return value
+
+
 @dataclass(frozen=True)
 class PluginReference:
     reference: str
@@ -280,17 +286,16 @@ def _check_share_scope(table: dict[str, Any], where: str) -> None:
 
 def _parse_remote(name: str, value: Any) -> str | Remote:
     where = f"[tool.federation.remotes.{name}]"
+    _nonempty_string(name, "[tool.federation.remotes] name")
     if isinstance(value, str):
-        return value
+        return _nonempty_string(value, f"{where}.entry")
     if not isinstance(value, dict):
         raise ValueError(f"{where} must be an entry string or table")
     reject_unknown_fields(value, REMOTE_FIELDS, where)
     _check_share_scope(value, where)
-    if "alias" in value and not isinstance(value["alias"], str):
-        raise ValueError(f"{where}.alias must be a string")
-    entry = value.get("entry")
-    if not isinstance(entry, str) or not entry:
-        raise ValueError(f"{where} requires an entry string")
+    if "alias" in value:
+        _nonempty_string(value["alias"], f"{where}.alias")
+    entry = _nonempty_string(value.get("entry"), f"{where}.entry")
     return Remote(name, entry, alias=value.get("alias"), share_scope=value.get("shareScope"))
 
 
@@ -308,13 +313,21 @@ def parse_table(table: dict[str, Any], root: Path) -> FederationConfig:
         raise ValueError("[tool.federation].exclude must be a list of patterns")
     if not table.get("name"):
         raise ValueError("[tool.federation] requires name")
+    name = _nonempty_string(table["name"], "[tool.federation].name")
+    version = _nonempty_string(table.get("version", "0.0.0"), "[tool.federation].version")
+    exposes = {
+        _nonempty_string(key, "[tool.federation.exposes] name"): _nonempty_string(
+            value, f"[tool.federation.exposes].{key}"
+        )
+        for key, value in table.get("exposes", {}).items()
+    }
     return FederationConfig(
-        name=str(table["name"]),
+        name=name,
         root=root.resolve(),
-        version=str(table.get("version", "0.0.0")),
+        version=version,
         share_strategy=table.get("shareStrategy", "version-first"),
         share_scope=table.get("shareScope", "default"),
-        exposes={str(k): str(v) for k, v in (table.get("exposes") or {}).items()},
+        exposes=exposes,
         remotes={k: _parse_remote(k, v) for k, v in (table.get("remotes") or {}).items()},
         shared={str(k): _parse_shared(str(k), v) for k, v in (table.get("shared") or {}).items()},
         exclude=list(table.get("exclude") or []),
