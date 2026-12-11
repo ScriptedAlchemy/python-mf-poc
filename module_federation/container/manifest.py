@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import copy
+import json
 import re
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..config import PluginReference, parse_runtime_plugins, reject_unknown_fields, resolve_runtime_plugins
 
 from ..runtime.errors import RUNTIME_013, coded_error
+from .compatibility import check_environment, validate_prerequisites
 
 if TYPE_CHECKING:
     from ..runtime.types import UserOptions
@@ -43,9 +47,17 @@ def _validate_fields(data: dict[str, Any]) -> None:
     if "remoteEntry" in meta:
         reject_unknown_fields(meta["remoteEntry"], {"name", "path", "type"}, "manifest.metaData.remoteEntry")
     python = data["python"]
+    if "requiredCapabilities" in python and not isinstance(python["requiredCapabilities"], list):
+        raise ValueError("requiredCapabilities must be a list")
+    for field in ("installedRequirements", "distributions"):
+        if field in python and not isinstance(python[field], dict):
+            raise ValueError(f"{field} must be a table")
     if "archive" not in python:
         raise ValueError("Missing Python source archive. Rebuild the remote with federation build.")
-    reject_unknown_fields(python, {"archive", "modules", "runtimePlugins"}, "manifest.python")
+    reject_unknown_fields(python, {
+        "archive", "modules", "runtimePlugins", "schemaVersion", "releaseId",
+        "requiresPython", "requiredCapabilities", "installedRequirements", "distributions",
+    }, "manifest.python")
     reject_unknown_fields(python["archive"], {"file", "sha256", "size"}, "manifest.python.archive")
     for index, module in enumerate(python["modules"]):
         reject_unknown_fields(module, {"name", "file", "package"}, f"manifest.python.modules[{index}]")
@@ -143,8 +155,32 @@ class Manifest:
     archive: SourceArchive
     modules: dict[str, OwnedModule] = field(default_factory=dict)
     runtime_plugins: list[PluginReference] = field(default_factory=list)
+    schema_version: int = 0
+    requires_python: str | None = None
+    required_capabilities: tuple[str, ...] = ()
+    installed_requirements: dict[str, str] = field(default_factory=dict)
+    distributions: dict[str, str] = field(default_factory=dict)
+    _document: dict[str, Any] | None = field(default=None, init=False, repr=False, compare=False)
+
+    @property
+    def release_id(self) -> str:
+        """Identity of the complete manifest contract and archive, including types."""
+        return release_identity(self._document if self._document is not None else self.to_json(_identity=False))
+
+    def check_environment(self) -> None:
+        check_environment(self.requires_python, self.required_capabilities, self.installed_requirements)
 
     def validate(self) -> None:
+        if type(self.schema_version) is not int or self.schema_version not in (0, 1):
+            raise ValueError(f"Unsupported Python manifest schema {self.schema_version!r}; this runtime supports 0 and 1")
+        validate_prerequisites(self.requires_python, self.required_capabilities, self.installed_requirements)
+        if self.schema_version == 0 and (self.requires_python or self.required_capabilities or self.installed_requirements or self.distributions):
+            raise ValueError("Python compatibility metadata requires manifestVersion = 1")
+        if not isinstance(self.distributions, dict) or any(
+            not isinstance(name, str) or not name or not isinstance(version, str) or not version
+            for name, version in self.distributions.items()
+        ):
+            raise ValueError("distributions must map names to full Python distribution versions")
         self.archive.validate()
         for plugin in self.runtime_plugins:
             if plugin.module not in self.modules:
@@ -209,14 +245,22 @@ class Manifest:
                 archive=SourceArchive(**data["python"]["archive"]),
                 modules=modules,
                 runtime_plugins=parse_runtime_plugins(data["python"].get("runtimePlugins", []), "manifest.python.runtimePlugins"),
+                schema_version=data["python"].get("schemaVersion", 0),
+                requires_python=data["python"].get("requiresPython"),
+                required_capabilities=tuple(data["python"].get("requiredCapabilities", [])),
+                installed_requirements=dict(data["python"].get("installedRequirements", {})),
+                distributions=dict(data["python"].get("distributions", {})),
             )
+            object.__setattr__(manifest, "_document", copy.deepcopy(data))
             manifest.validate()
+            if "releaseId" in data["python"] and data["python"]["releaseId"] != manifest.release_id:
+                raise ValueError("Python manifest releaseId does not match its complete release contract")
             return manifest
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             coded_error(RUNTIME_013, {"manifestUrl": where}, f"{type(exc).__name__}: {exc}")
 
-    def to_json(self) -> dict[str, Any]:
-        return {
+    def to_json(self, *, _identity: bool = True) -> dict[str, Any]:
+        data = {
             "id": self.id,
             "name": self.name,
             "metaData": {
@@ -275,3 +319,28 @@ class Manifest:
                 ]
             },
         }
+        if self.schema_version:
+            data["python"].update({
+                "schemaVersion": self.schema_version,
+                **({"requiresPython": self.requires_python} if self.requires_python is not None else {}),
+                **({"requiredCapabilities": list(self.required_capabilities)} if self.required_capabilities else {}),
+                **({"installedRequirements": dict(self.installed_requirements)} if self.installed_requirements else {}),
+                **({"distributions": dict(self.distributions)} if self.distributions else {}),
+            })
+        if _identity:
+            identity = release_identity(data)
+            # buildInfo.hash is an existing SDK field understood by legacy readers.
+            data["metaData"]["buildInfo"]["hash"] = identity
+            if self.schema_version:
+                data["python"]["releaseId"] = identity
+        return data
+
+
+def release_identity(document: dict[str, Any]) -> str:
+    """Hash semantic wire metadata, excluding self hashes and builder version."""
+    canonical = copy.deepcopy(document)
+    metadata = canonical.get("metaData", {})
+    metadata.get("buildInfo", {}).pop("hash", None)
+    metadata.pop("pluginVersion", None)
+    canonical.get("python", {}).pop("releaseId", None)
+    return sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
