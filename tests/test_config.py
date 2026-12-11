@@ -91,6 +91,10 @@ def test_config_checks_plugin_reference_shape(tmp_path, reference):
     ('shared.package.singleton = "false"', "shared.package.singleton"),
     ('shared.package.version = 2', "shared.package.version"),
     ('remotes.catalog = {entry="somewhere",shareScope=[1]}', "shareScope"),
+    ('remotes.catalog = ""', "remotes.catalog"),
+    ('remotes.catalog = {entry="somewhere",alias=""}', "alias"),
+    ('version = 1.2', "version"),
+    ('exposes."./api" = 3', "exposes"),
     ('exclude = "tests"', "exclude"),
 ])
 def test_cli_rejects_malformed_tables_without_publishing(tmp_path, capsys, setting, field):
@@ -100,3 +104,9 @@ def test_cli_rejects_malformed_tables_without_publishing(tmp_path, capsys, setti
     assert main(["build", "--project", str(tmp_path)]) == 1
     assert field in capsys.readouterr().err
     assert not (tmp_path / "dist").exists()
+
+
+@pytest.mark.parametrize("name", [True, 42, [], "   "])
+def test_config_requires_a_string_name(tmp_path, name):
+    with pytest.raises(ValueError, match="name"):
+        parse_table({"name": name}, root=tmp_path)
