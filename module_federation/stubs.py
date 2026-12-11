@@ -66,6 +66,20 @@ def _declarations(body: list[ast.stmt], typing_names: dict[str, str]) -> list[as
             if not node.body and not node.orelse:
                 continue
             node.body = node.body or [_ellipsis()]
+        elif isinstance(node, ast.Try):
+            had_finally = bool(node.finalbody)
+            node.body = _declarations(node.body, typing_names)
+            node.orelse = _declarations(node.orelse, typing_names)
+            node.finalbody = _declarations(node.finalbody, typing_names)
+            for handler in node.handlers:
+                handler.body = _declarations(handler.body, typing_names)
+            if not (node.body or node.orelse or node.finalbody or any(handler.body for handler in node.handlers)):
+                continue
+            node.body = node.body or [_ellipsis()]
+            if had_finally and not node.finalbody:
+                node.finalbody = [_ellipsis()]
+            for handler in node.handlers:
+                handler.body = handler.body or [_ellipsis()]
         elif isinstance(node, ast.Assign):
             if not all(isinstance(target, ast.Name) for target in node.targets):
                 continue
@@ -82,6 +96,39 @@ def _declarations(body: list[ast.stmt], typing_names: dict[str, str]) -> list[as
             continue
         kept.append(node)
     return kept
+
+
+def _implicit_exports(body: list[ast.stmt]) -> set[str] | None:
+    """The public bindings of a module without an explicit or dynamic export list."""
+    names: set[str] = set()
+    for node in body:
+        nested: list[ast.stmt] = []
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.Import):
+            names.update(alias.asname or alias.name.partition(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module != "__future__":
+            if any(alias.name == "*" for alias in node.names):
+                # Resolving external wildcard exports would require importing
+                # code. Leave them implicit instead of narrowing their API.
+                return None
+            names.update(alias.asname or alias.name for alias in node.names)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)) or (
+            sys.version_info >= (3, 12) and isinstance(node, ast.TypeAlias)
+        ):
+            names.update(part.id for part in ast.walk(node) if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Store))
+        elif isinstance(node, ast.If):
+            nested = [*node.body, *node.orelse]
+        elif isinstance(node, ast.Try):
+            nested = [*node.body, *node.orelse, *node.finalbody, *(stmt for handler in node.handlers for stmt in handler.body)]
+        if nested:
+            exports = _implicit_exports(nested)
+            if exports is None:
+                return None
+            names.update(exports)
+    if "__all__" in names:
+        return None
+    return {name for name in names if not name.startswith("_")}
 
 
 class _Imports(ast.NodeTransformer):
@@ -119,12 +166,23 @@ class _Imports(ast.NodeTransformer):
             self._require(local)
             for alias in node.names:
                 self._require(f"{local}.{alias.name}" if local else alias.name)
+        if node.module != "__future__":
+            for alias in node.names:
+                if alias.name != "*" and alias.asname is None:
+                    alias.asname = alias.name
         return node
 
     def visit_Import(self, node: ast.Import) -> list[ast.stmt]:
         imports: list[ast.stmt] = []
         for alias in node.names:
             if not self._is_private(alias.name):
+                # Unlike .py sources, stubs only reexport imports with an
+                # explicit alias. Preserve the binding of dotted imports too.
+                if alias.asname is None and "." not in alias.name:
+                    alias.asname = alias.name
+                if alias.asname is None:
+                    top = alias.name.partition(".")[0]
+                    imports.append(ast.Import(names=[ast.alias(name=top, asname=top)]))
                 imports.append(ast.Import(names=[alias]))
                 continue
             self._require(alias.name)
@@ -179,6 +237,12 @@ def _write_remote(directory: Path, namespace: str, manifest: Manifest, source: A
             text, origin = source.read(module.file)
             tree = ast.parse(text, filename=origin)
             tree.body = _declarations(tree.body, _typing_names(tree))
+            exports = _implicit_exports(tree.body)
+            if exports is not None:
+                tree.body.append(ast.Assign(
+                    targets=[ast.Name(id="__all__", ctx=ast.Store())],
+                    value=ast.List(elts=[ast.Constant(value=name) for name in sorted(exports)], ctx=ast.Load()),
+                ))
             package = name if module.package else name.rpartition(".")[0]
             transformer.package = f"{prefix}.{package}" if package else prefix
             stub = ast.unparse(ast.fix_missing_locations(transformer.visit(tree))) + "\n"
