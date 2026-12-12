@@ -218,9 +218,10 @@ federation types --project storefront --facade federation_remotes \
   --watch --poll-remote 2
 ```
 
-HTTP polling sends conditional requests when the server supplies ETag or
-Last-Modified validators. A 304 response or an unchanged release identity
-avoids archive fetches and regeneration. A changed identity refreshes types.
+HTTP polling sends conditional requests when the server supplies an ETag.
+Otherwise it reads the manifest at each interval so it can detect releases
+published within the same second. An unchanged release identity avoids archive
+fetches and regeneration. A changed identity refreshes types.
 If the refresh fails after discovering a change, a later polling interval
 retries it even when the server responds 304. All polling intervals must be
 finite positive numbers.

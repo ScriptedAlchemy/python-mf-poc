@@ -1,4 +1,5 @@
 import hashlib
+import http.client
 import http.server
 import json
 import os
@@ -11,6 +12,7 @@ from module_federation import FederationError, development
 from module_federation.build import build_project
 from module_federation.config import load_config
 from module_federation.container.manifest import Manifest
+from module_federation.server import serve_in_thread
 from module_federation.stubs import CONTRACTS_FILE
 
 
@@ -267,6 +269,29 @@ def test_explicit_http_polling_uses_conditional_requests_and_retries_failed_refr
         assert watcher.poll(now=6) is None
 
 
+def test_http_poll_detects_rebuild_with_identical_last_modified(tmp_path):
+    root = provider(tmp_path / "provider")
+    directory = build_project(root)
+    entry = directory / "mf-manifest.json"
+    timestamp = 1_700_000_000
+    os.utime(entry, (timestamp, timestamp))
+    server, base = serve_in_thread(directory)
+    try:
+        project = consumer(tmp_path / "host", base + entry.name)
+        watcher = development.ConsumerWatcher(project, poll_remote=1.0)
+        output = watcher.start()
+        assert watcher.poll(now=0) is None
+        rewrite(root / "api.py", "def discounted_price() -> int: return 8\n")
+        build_project(root)
+        os.utime(entry, (timestamp, timestamp))
+        assert watcher.poll(now=1) == output
+        assert "discounted_price" in (output / "catalog" / "_mf_sources" / "api.pyi").read_text()
+        assert watcher.poll(now=2) is None
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_dev_rebuilds_refreshes_consumer_types_and_closes_server(tmp_path, monkeypatch):
     root = provider(tmp_path / "provider")
     project = consumer(tmp_path / "host", "http://127.0.0.1:1/mf-manifest.json")
@@ -347,7 +372,8 @@ def test_dev_retries_failed_consumer_refresh_without_a_new_provider_edit(tmp_pat
     development.run_dev(root, None, {}, host="127.0.0.1", port=0, consumers=[str(project)])
 
 
-def test_watch_loop_reports_recoverable_error_and_stops_without_sleeping(tmp_path, capsys):
+@pytest.mark.parametrize("error", [ValueError("fix this input"), http.client.IncompleteRead(b"", 12)])
+def test_watch_loop_reports_recoverable_error_and_stops_without_sleeping(tmp_path, capsys, error):
     calls = []
     outputs = []
 
@@ -359,12 +385,12 @@ def test_watch_loop_reports_recoverable_error_and_stops_without_sleeping(tmp_pat
     def poll():
         calls.append(None)
         if len(calls) == 1:
-            raise ValueError("fix this input")
+            raise error
         return tmp_path
 
     development.watch_loop(poll, 0.5, stop=Stop(), on_change=outputs.append)
     assert outputs == [tmp_path]
-    assert "federation: fix this input" in capsys.readouterr().err
+    assert f"federation: {error}" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("interval", [0, -1, float("nan"), float("inf")])

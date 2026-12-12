@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import http.client
 import json
 import math
 import os
@@ -26,7 +27,7 @@ from .server import serve
 from .stubs import CONTRACTS_FILE, generate_types
 
 _IGNORED_DIRS = {"dist", "build", "__pycache__", "node_modules", "tests"}
-_EXPECTED_ERRORS = (BuildError, FederationError, ValueError, OSError, SyntaxError)
+_EXPECTED_ERRORS = (BuildError, FederationError, ValueError, OSError, SyntaxError, http.client.HTTPException)
 
 
 def positive_interval(value: float) -> float:
@@ -160,8 +161,7 @@ class ConsumerWatcher:
         self.poll_remote = positive_interval(poll_remote) if poll_remote is not None else None
         self._local: dict[str, str | None] = {}
         self._releases: dict[str, str] = {}
-        self._headers: dict[str, dict[str, str]] = {}
-        self._pending: set[str] = set()
+        self._etag_releases: dict[str, tuple[str, str]] = {}
         self._next_remote = 0.0
 
     def _snapshot(self) -> dict[str, str | None]:
@@ -179,33 +179,27 @@ class ConsumerWatcher:
         data = json.loads(contracts.read_text(encoding="utf-8")) if contracts.is_file() else {"remotes": []}
         self._releases = {remote["entry"]: remote["release_id"] for remote in data["remotes"]}
         self._local = local
-        self._pending.clear()
         return output
 
     def _changed_http_manifest(self, entry: str) -> bool:
-        request = urllib.request.Request(entry, headers=self._headers.get(entry, {}))
+        cached = self._etag_releases.get(entry)
+        request = urllib.request.Request(entry, headers={"If-None-Match": cached[0]} if cached else {})
         try:
             with urllib.request.urlopen(request, timeout=10.0) as response:
-                document = json.loads(response.read())
-                headers = {}
-                if response.headers.get("ETag"):
-                    headers["If-None-Match"] = response.headers["ETag"]
-                if response.headers.get("Last-Modified"):
-                    headers["If-Modified-Since"] = response.headers["Last-Modified"]
+                release = Manifest.parse(json.loads(response.read()), entry).release_id
+                etag = response.headers.get("ETag")
         except urllib.error.HTTPError as error:
-            if error.code != 304:
-                error.close()
-                raise
             error.close()
-            # A prior refresh may have failed after fetching this manifest.
-            # Retry at the next explicit network interval even when its ETag
-            # has not changed; otherwise a transient archive failure sticks.
-            return entry in self._pending
-        self._headers[entry] = headers
-        changed = Manifest.parse(document, entry).release_id != self._releases.get(entry)
-        if changed:
-            self._pending.add(entry)
-        return changed
+            if error.code != 304 or cached is None:
+                raise
+            release = cached[1]
+        else:
+            # Last-Modified alone cannot distinguish releases built in the same second.
+            if etag:
+                self._etag_releases[entry] = (etag, release)
+            else:
+                self._etag_releases.pop(entry, None)
+        return release != self._releases.get(entry)
 
     def poll(self, *, now: float | None = None) -> Path | None:
         local = self._snapshot()
