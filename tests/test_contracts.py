@@ -303,6 +303,26 @@ def test_facade_generation_preserves_unowned_directories(tmp_path):
     assert original.read_text() == "CUSTOM = True\n"
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_facade_respects_authored_stub_import_exports(tmp_path, explicit):
+    root = tmp_path / "provider"
+    provider(root)
+    (root / "models.py").write_text("class Product: pass\n")
+    (root / "api.pyi").write_text(
+        "from models import Product as Item, Product as Product\n"
+        "import models as models, models as helpers\n"
+        + ('__all__ = ["Item", "helpers"]\n' if explicit else "")
+    )
+    build_project(root)
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.federation]\nname="host"\n[tool.federation.remotes]\ncatalog="provider/dist/mf-manifest.json"\n'
+    )
+    output = generate_types(load_config(tmp_path), {}, facade="bindings")
+    expose = json.loads((output / CONTRACTS_FILE).read_text())["remotes"][0]["exposes"]["./api"]
+    assert expose["exports"] == ({"Item": "class", "helpers": "unknown"} if explicit
+                                 else {"Product": "class", "models": "unknown"})
+
+
 def test_facade_remains_valid_when_literal_exports_have_no_python_identifiers(tmp_path):
     provider(tmp_path / "provider", '__all__ = ["not-a-name", "class"]\n')
     (tmp_path / "pyproject.toml").write_text('[tool.federation]\nname="host"\n[tool.federation.remotes]\ncatalog="provider/dist/mf-manifest.json"\n')

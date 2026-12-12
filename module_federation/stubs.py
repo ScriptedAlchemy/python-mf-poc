@@ -234,8 +234,7 @@ class _Imports(ast.NodeTransformer):
         imports: list[ast.stmt] = []
         for alias in node.names:
             if not self._is_private(alias.name):
-                # Unlike .py sources, stubs only reexport imports with an
-                # explicit alias. Preserve the binding of dotted imports too.
+                # Use a redundant alias to preserve an implicit source reexport.
                 if alias.asname is None and "." not in alias.name and not self.authored_stub:
                     alias.asname = alias.name
                 if alias.asname is None and not self.authored_stub:
@@ -245,12 +244,12 @@ class _Imports(ast.NodeTransformer):
                 continue
             self._require(alias.name)
             top, dot, _ = alias.name.partition(".")
-            if alias.asname or dot:
+            if dot:
                 imports.append(ast.Import(names=[ast.alias(name=f"{self.prefix}.{alias.name}", asname=alias.asname)]))
-            if not alias.asname:
-                imports.append(ast.ImportFrom(
-                    module=self.prefix, names=[ast.alias(name=top, asname=None if self.authored_stub else top)], level=0,
-                ))
+                if alias.asname:
+                    continue
+            binding = alias.asname or (None if self.authored_stub else top)
+            imports.append(ast.ImportFrom(module=self.prefix, names=[ast.alias(name=top, asname=binding)], level=0))
         return imports
 
 
@@ -282,12 +281,12 @@ def _export_details(trees: dict[str, tuple[ast.Module, str]], module: str) -> di
                     for alias in node.names:
                         if alias.name != "*":
                             bindings[alias.asname or alias.name] = ("import", target, alias.name)
-                            if alias.asname is not None:
+                            if alias.asname == alias.name:
                                 visible.add(alias.asname)
                 elif isinstance(node, ast.Import):
                     for alias in node.names:
                         bindings[alias.asname or alias.name.partition(".")[0]] = ("unknown", "", "")
-                        if alias.asname is not None:
+                        if alias.asname == alias.name:
                             visible.add(alias.asname)
                 elif isinstance(node, (ast.Assign, ast.AnnAssign)):
                     targets = node.targets if isinstance(node, ast.Assign) else [node.target]
