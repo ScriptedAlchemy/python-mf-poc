@@ -303,7 +303,8 @@ remote, which imports `planning` from an independently built `warehouse`
 remote. The driver encodes batches with `msgpack`. The warehouse archive
 carries its own decoder (`u-msgpack-python==2.8.0`), its private `Queue`
 class, and `more-itertools==10.8.0` to split orders into picker waves.
-Workers need only Ray and the federation runtime to execute those remotes.
+Both remotes build and run with the base `module-federation` installation.
+Only the demo host uses Ray to schedule actors across nodes.
 
 Scoring v1 divides the work evenly among pickers. V2 accounts for the longest
 order in each wave and the handoff before the next wave starts. The driver
@@ -312,25 +313,30 @@ from 21 to 36 minutes while Atlanta stays at 13. It then promotes the second
 actor and verifies that Atlanta moves to 21 minutes. Both actors keep their
 IDs, node placements and batch counters through the rollout.
 
-From the repository root, run the example on two local Ray nodes.
+From the repository root, start the demo host and two local Ray nodes.
 
 ```sh
 python -m pip install -e '.[ray]'
 python examples/ray/run_demo.py
 ```
 
-For a multi-machine run, install the runtime and a matching Ray version on
-each node. Publish the following three directories under one worker-reachable
-HTTP(S) artifact root. The scoring manifests both refer to
-`../warehouse/mf-manifest.json`. The build environment needs pip to fetch
-the bundled dependencies on its first build. The cluster needs two live nodes
-with a CPU available on each.
+To publish the remotes, build them with the base federation CLI and pip.
+Serve the three output directories under one HTTP(S) URL reachable from the
+workers. Both scoring manifests refer to `../warehouse/mf-manifest.json`.
 
 ```sh
 federation build --project examples/ray/warehouse --out artifacts/warehouse
 federation build --project examples/ray/scoring_v1 --out artifacts/scoring_v1
 federation build --project examples/ray/scoring_v2 --out artifacts/scoring_v2
-# On the cluster head, set ARTIFACT_ROOT to the URL serving artifacts/.
+```
+
+To use an existing Ray cluster, install the federation runtime in the actor
+environment. Use matching Ray versions across the cluster with one CPU
+available on each of two nodes. On the head node, install the demo dependencies
+with `python -m pip install -e '.[ray]'` from the repository root. Set
+`ARTIFACT_ROOT` to the URL serving `artifacts/` and run the driver.
+
+```sh
 python examples/ray/run_demo.py --address auto \
   --v1-url "$ARTIFACT_ROOT/scoring_v1/mf-manifest.json" \
   --v2-url "$ARTIFACT_ROOT/scoring_v2/mf-manifest.json"
